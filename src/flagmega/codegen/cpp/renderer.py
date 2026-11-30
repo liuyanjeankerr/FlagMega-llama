@@ -1435,11 +1435,11 @@ def _reject_unsupported_constructs(
         str(call.get("call"))
         for call in descriptor.get("render_calls", ())
         if ((call.get("family") in {"block_fp8", "matmul_glu"}
-             and call.get("weight_encoding") not in {"IQ4_XS", "Q4_K", "Q4_0", "Q4_1", "Q6_K"})
+             and call.get("weight_encoding") not in {"IQ4_XS", "Q4_K", "Q4_0", "Q4_1", "Q5_0", "Q6_K", "Q8_0"})
             or (call.get("family") == "interleaved_projection"
                 and call.get("weight_encoding") not in {"IQ4_XS", "Q4_K"})
             or (call.get("family") == "embedding"
-                and call.get("weight_encoding") not in {None, "IQ4_XS", "Q4_K", "Q4_0", "Q4_1", "Q6_K"}))
+                and call.get("weight_encoding") not in {None, "IQ4_XS", "Q4_K", "Q4_0", "Q4_1", "Q5_0", "Q6_K", "Q8_0"}))
     )
     if unsupported_encodings:
         raise CodegenError(

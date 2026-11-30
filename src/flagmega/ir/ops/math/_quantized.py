@@ -7,8 +7,8 @@ from flagmega.ir.types import DType
 from flagmega.ir.model import tensor_type
 
 # Encoding -> (bytes, logical elements) of one GGML quantization block.
-BLOCK_BYTES = {"IQ4_XS": 136, "Q4_K": 144, "Q4_0": 18, "Q4_1": 20, "Q6_K": 210, "Q8_0": 34}
-BLOCK_ELEMENTS = {"IQ4_XS": 256, "Q4_K": 256, "Q4_0": 32, "Q4_1": 32, "Q6_K": 256, "Q8_0": 32}
+BLOCK_BYTES = {"IQ4_XS": 136, "Q4_K": 144, "Q4_0": 18, "Q4_1": 20, "Q5_0": 22, "Q6_K": 210, "Q8_0": 34}
+BLOCK_ELEMENTS = {"IQ4_XS": 256, "Q4_K": 256, "Q4_0": 32, "Q4_1": 32, "Q5_0": 32, "Q6_K": 256, "Q8_0": 32}
 
 
 def block_elements(encoding):
@@ -82,6 +82,16 @@ def decode_native_rows(weight, encoding, *, logical_k=None):
         packed = blocks[..., 4:].long()
         codes = torch.cat((packed & 15, packed >> 4), dim=-1)
         return (d * codes.float() + minimum).reshape(weight.shape[0], k)
+    if encoding == "Q5_0":
+        # d (2) | qh[4] (top bit of every 32-wide group) | qs[16] nibbles.
+        packed = blocks[..., 6:].long()
+        codes = torch.cat((packed & 15, packed >> 4), dim=-1)
+        feature = torch.arange(32, device=weight.device)
+        high = (blocks[..., 2 + feature // 8].long() >> feature % 8) & 1
+        return (d * ((codes | (high << 4)).float() - 16)).reshape(weight.shape[0], k)
+    if encoding == "Q8_0":
+        payload = blocks[..., 2:].contiguous().view(torch.int8).float()
+        return (d * payload).reshape(weight.shape[0], k)
     if encoding == "Q6_K":
         # ql holds the first 64 low nibbles, then 64 high nibbles, per 128
         # features; qh supplies the upper two bits of each code. d is the

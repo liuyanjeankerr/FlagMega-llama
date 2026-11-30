@@ -1066,7 +1066,7 @@ def _block_fp8_call(raw) -> dict[str, object]:
         owner="TIR block-FP8",
     )
     encoding = raw.get("semantic_attrs", {}).get("weight_encoding")
-    if encoding not in (None, "IQ4_XS", "Q4_K", "Q4_0", "Q4_1", "Q6_K", "Q8_0"):
+    if encoding not in (None, "IQ4_XS", "Q4_K", "Q4_0", "Q4_1", "Q5_0", "Q6_K", "Q8_0"):
         raise CodegenError(f"Unsupported native GGUF weight encoding {encoding!r}.")
     try:
         precision = normalize_block_scaled_precision(raw["semantic_attrs"], "TIR block-FP8")
@@ -1300,7 +1300,7 @@ def _matmul_glu_call(raw) -> dict[str, object]:
     up_encoding = raw.get("semantic_attrs", {}).get("up_weight_encoding")
     if gate_encoding != up_encoding:
         raise CodegenError("Native GGUF MatMulGlu requires matching gate/up encodings.")
-    if gate_encoding not in (None, "IQ4_XS", "Q4_K", "Q4_0", "Q4_1", "Q6_K"):
+    if gate_encoding not in (None, "IQ4_XS", "Q4_K", "Q4_0", "Q4_1", "Q5_0", "Q6_K", "Q8_0"):
         raise CodegenError(f"Unsupported native GGUF MatMulGlu encoding {gate_encoding!r}.")
     try:
         precision = normalize_glu_activation_quantization(raw.get("semantic_attrs", {}), "TIR MatMulGlu")
@@ -1385,6 +1385,93 @@ def _matmul_glu_call(raw) -> dict[str, object]:
             "gate_scale": gate_scale, "up_scale": up_scale,
         }, result)
     return context
+
+
+def _quantized_moe_decode_call(raw) -> dict[str, object]:
+    value = _buffer(raw, "inputs", "value")
+    router = _buffer(raw, "inputs", "router_weight")
+    gate = _buffer(raw, "inputs", "gate_weight")
+    up = _buffer(raw, "inputs", "up_weight")
+    down = _buffer(raw, "inputs", "down_weight")
+    result = _buffer(raw, "outputs", "result")
+    attrs = raw.get("semantic_attrs", {})
+    gate_encoding = attrs.get("gate_weight_encoding")
+    up_encoding = attrs.get("up_weight_encoding")
+    down_encoding = attrs.get("down_weight_encoding")
+    if gate_encoding != up_encoding:
+        raise CodegenError("TIR QuantizedMoeDecode requires matching gate/up encodings.")
+    if gate_encoding not in GGUF_BLOCK_BYTES or down_encoding not in GGUF_BLOCK_BYTES:
+        raise CodegenError(
+            f"Unsupported native GGUF MoE encodings {gate_encoding!r}/{down_encoding!r}."
+        )
+    value_shape = _static_shape(value["abi"], "logical_shape")
+    result_local = _static_shape(result["abi"], "local_capacity_shape")
+    if len(value_shape) != 2 or value_shape[0] != 1 or len(result_local) != 2:
+        raise CodegenError("TIR QuantizedMoeDecode requires one decode-1 GEMV row.")
+    if value["abi"]["scalar_dtype"] != "bfloat16" or int(value["abi"].get("scalar_lane_count", 1)) != 1:
+        raise CodegenError("TIR QuantizedMoeDecode requires scalar BF16 activations.")
+    router_shape = _static_shape(router["abi"], "logical_shape")
+    gate_shape = _static_shape(gate["abi"], "logical_shape")
+    up_shape = _static_shape(up["abi"], "logical_shape")
+    down_shape = _static_shape(down["abi"], "logical_shape")
+    if any(len(shape) != 3 for shape in (gate_shape, up_shape, down_shape)) or len(router_shape) != 2:
+        raise CodegenError("TIR QuantizedMoeDecode requires rank-two routing and rank-three expert banks.")
+    hidden = value_shape[1]
+    experts, intermediate, gate_row_bytes = gate_shape
+    down_rows, down_columns, down_row_bytes = down_shape
+    top_k = int(attrs["top_k"])
+    if (
+        router_shape != (experts, hidden)
+        or up_shape != gate_shape
+        or down_rows != experts
+        or down_columns != hidden
+        or intermediate <= 0
+        or top_k <= 0
+        or top_k > experts
+    ):
+        raise CodegenError("TIR QuantizedMoeDecode expert banks disagree with the decode-1 ABI.")
+    elements = GGUF_BLOCK_ELEMENTS[gate_encoding]
+    bytes_per_block = GGUF_BLOCK_BYTES[gate_encoding]
+    if hidden % elements or gate_row_bytes != hidden // elements * bytes_per_block:
+        raise CodegenError("TIR QuantizedMoeDecode gate/up rows must be whole packed blocks.")
+    down_elements = GGUF_BLOCK_ELEMENTS[down_encoding]
+    down_bytes_per_block = GGUF_BLOCK_BYTES[down_encoding]
+    if intermediate % down_elements or down_row_bytes != intermediate // down_elements * down_bytes_per_block:
+        raise CodegenError("TIR QuantizedMoeDecode down rows must be whole packed blocks.")
+    if any(not _moe_contiguous_strides(binding["abi"]) for binding in (gate, up, down, router)):
+        raise CodegenError("TIR QuantizedMoeDecode expert banks must be row-contiguous.")
+    context = {
+        "value": _pointer(value),
+        "router_weight": _pointer(router),
+        "gate_weight": _pointer(gate),
+        "up_weight": _pointer(up),
+        "down_weight": _pointer(down),
+        "result": _pointer(result),
+        "experts": experts,
+        "intermediate": intermediate,
+        "top_k": top_k,
+        "hidden": hidden,
+        "gate_row_bytes": gate_row_bytes,
+        "down_row_bytes": down_row_bytes,
+        "destination_offset": emit_local_scalar_offset(result["abi"], ("0", "0")),
+        "weight_encoding": gate_encoding,
+        "down_weight_encoding": down_encoding,
+    }
+    return context
+
+
+def _moe_contiguous_strides(abi: Mapping[str, object]) -> bool:
+    shape = abi.get("logical_shape", ())
+    strides = abi.get("scalar_storage_strides", ())
+    if (not isinstance(shape, tuple) or not isinstance(strides, tuple)
+            or len(shape) != len(strides) or not shape):
+        return False
+    expected = 1
+    for extent, stride in zip(reversed(shape), reversed(strides), strict=True):
+        if stride != expected:
+            return False
+        expected *= int(extent)
+    return True
 
 
 def _boxing_call(raw) -> dict[str, object]:
@@ -9214,6 +9301,7 @@ _FAMILY_ENCODERS = {
     "norm_apply": _norm_apply_call,
     "gated_norm_apply": _gated_norm_apply_call,
     "matmul_glu": _matmul_glu_call,
+    "quantized_moe_decode": _quantized_moe_decode_call,
     "elementwise": _elementwise_call,
     "norm_stats": _norm_stats_call,
     "dense_matmul": _dense_matmul_call,

@@ -38,6 +38,7 @@ from flagmega.ir.ops.nn.packed_matmul_glu import PackedMatMulGlu
 from flagmega.ir.ops.nn.packed_qwen3_paged_attention import PackedQwen3PagedAttention
 from flagmega.ir.ops.nn.paged_attention import PagedAttention
 from flagmega.ir.ops.nn.partitioned_sparse_experts_down import PartitionedSparseExpertsDown
+from flagmega.ir.ops.nn.quantized_moe_decode import QuantizedMoeDecode
 from flagmega.ir.ops.nn.qkv_parallel_linear import QKVParallelLinear
 from flagmega.ir.ops.nn.qkv_rope_with_cache import QKVRoPEWithCache
 from flagmega.ir.ops.nn.qwen3_paged_attention import Qwen3PagedAttention
@@ -93,6 +94,7 @@ __all__ = [
     "PackedMatMulGlu",
     "PackedDenseMatMulGlu",
     "PackedQwen3PagedAttention",
+    "QuantizedMoeDecode",
     "PagedAttention",
     "RoPE",
     "RotaryEmbedding",

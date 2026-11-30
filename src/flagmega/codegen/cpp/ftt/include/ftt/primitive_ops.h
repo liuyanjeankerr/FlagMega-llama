@@ -383,6 +383,134 @@ FTT_DEVICE_INLINE float cpu_cascade_sum_squares(long long size,
     return sum;
 }
 
+// Row-parallel, bit-identical form of the cascade above for team execution.
+// The eight cascade rows are independent chains of adds, so each team thread
+// accumulates its rows with the same per-lane operations in the same order;
+// cpu_cascade_fold_squares then reproduces the serial fold over the 32
+// partials. Only one kernel is active per launch, so one shared scratch is
+// safe.
+inline float cascade_row_scratch[8][4] = {};
+
+template <class TValueAt,
+          class = std::enable_if_t<!std::is_pointer_v<TValueAt>>>
+FTT_DEVICE_INLINE void cpu_cascade_row_partials(long long size,
+                                                TValueAt value_at,
+                                                int row) {
+    if (size < 4) {
+        return;
+    }
+    constexpr int rows = 8;
+    constexpr int lanes = 4;
+    constexpr int levels = 4;
+    float partials[levels][lanes] = {};
+    const long long vector_count = size / lanes;
+    const long long group_count = vector_count / rows;
+    int ceil_log2 = 0;
+    while ((1LL << ceil_log2) < group_count) {
+        ++ceil_log2;
+    }
+    const int level_power = ceil_log2 / levels > 4 ? ceil_log2 / levels : 4;
+    const long long level_step = 1LL << level_power;
+    const long long level_mask = level_step - 1;
+    long long group = 0;
+    for (; group + level_step <= group_count;) {
+        for (long long step = 0; step < level_step; ++step, ++group) {
+            for (int lane = 0; lane < lanes; ++lane) {
+                const float value =
+                    value_at((group * rows + row) * lanes + lane);
+                const volatile float product = value * value;
+                partials[0][lane] += product;
+            }
+        }
+        for (int level = 1; level < levels; ++level) {
+            for (int lane = 0; lane < lanes; ++lane) {
+                partials[level][lane] += partials[level - 1][lane];
+                partials[level - 1][lane] = 0.0f;
+            }
+            const long long mask = level_mask << (level * level_power);
+            if ((group & mask) != 0) {
+                break;
+            }
+        }
+    }
+    for (; group < group_count; ++group) {
+        for (int lane = 0; lane < lanes; ++lane) {
+            const float value = value_at((group * rows + row) * lanes + lane);
+            const volatile float product = value * value;
+            partials[0][lane] += product;
+        }
+    }
+    for (int level = 1; level < levels; ++level) {
+        for (int lane = 0; lane < lanes; ++lane) {
+            partials[0][lane] += partials[level][lane];
+        }
+    }
+
+    long long vector = group_count * rows;
+    if (row < 2) {
+        for (; vector + 2 <= vector_count; vector += 2) {
+            for (int lane = 0; lane < lanes; ++lane) {
+                const float value = value_at((vector + row) * lanes + lane);
+                const volatile float product = value * value;
+                partials[0][lane] += product;
+            }
+        }
+    }
+    for (int lane = 0; lane < lanes; ++lane) {
+        cascade_row_scratch[row][lane] = partials[0][lane];
+    }
+}
+
+// Requires cascade_row_scratch to be filled by cpu_cascade_row_partials for
+// every row of the team; every caller computes the same bit-identical sum.
+template <class TValueAt,
+          class = std::enable_if_t<!std::is_pointer_v<TValueAt>>>
+FTT_DEVICE_INLINE float cpu_cascade_fold_squares(long long size,
+                                                 TValueAt value_at) {
+    if (size < 4) {
+        float sum = 0.0f;
+        for (long long index = 0; index < size; ++index) {
+            const float value = value_at(index);
+            const volatile float product = value * value;
+            sum += product;
+        }
+        return sum;
+    }
+    constexpr int rows = 8;
+    constexpr int lanes = 4;
+    float partial_zero[lanes];
+    float partial_one[lanes];
+    for (int lane = 0; lane < lanes; ++lane) {
+        partial_zero[lane] = cascade_row_scratch[0][lane];
+        partial_one[lane] = cascade_row_scratch[1][lane];
+    }
+    for (int row = 2; row < rows; row += 2) {
+        for (int lane = 0; lane < lanes; ++lane) {
+            partial_zero[lane] += cascade_row_scratch[row][lane];
+            partial_one[lane] += cascade_row_scratch[row + 1][lane];
+        }
+    }
+
+    const long long vector_count = size / lanes;
+    const long long group_count = vector_count / rows;
+    long long vector = group_count * rows;
+    for (; vector + 2 <= vector_count; vector += 2) {
+    }
+    float sum = 0.0f;
+    for (long long index = vector * lanes; index < size; ++index) {
+        const float value = value_at(index);
+        const volatile float product = value * value;
+        sum += product;
+    }
+    for (int lane = 0; lane < lanes; ++lane) {
+        sum += partial_zero[lane];
+    }
+    for (int lane = 0; lane < lanes; ++lane) {
+        sum += partial_one[lane];
+    }
+    return sum;
+}
+
 #if defined(FTT_ARCH_CPU)
 // The same cascade over one contiguous bf16 row. Under NEON each of the 32
 // accumulators is a lane of eight vectors, so every lane still adds the same
@@ -484,14 +612,8 @@ FTT_DEVICE_INLINE float cpu_cascade_sum_squares(long long size,
     }
     return sum;
 }
-// Row-parallel, bit-identical form of the cascade above for team execution.
-// The eight cascade rows are independent chains of adds, so each team thread
-// accumulates its rows with exactly the per-lane operations the serial form
-// applies in the same order; cpu_cascade_fold_squares then reproduces the
-// serial fold over the 32 partials. Only one kernel is active per launch, so
-// a single shared scratch is safe.
-inline float cascade_row_scratch[8][4] = {};
-
+// NEON pointer form of the row-parallel cascade; bit-identical to the
+// template forms above.
 FTT_DEVICE_INLINE void cpu_cascade_row_partials(long long size,
                                                 const bfloat16_t *values,
                                                 int row) {

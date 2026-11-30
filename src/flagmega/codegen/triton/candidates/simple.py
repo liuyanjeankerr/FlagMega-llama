@@ -232,6 +232,25 @@ def _rms_vector_schedule(contract, parameters):
     )
 
 
+class QuantizedMoeDecodeCandidateProvider:
+    op_names = frozenset({"nn.quantized_moe_decode"})
+
+    def propose(self, node: Node, context: TritonCandidateContext) -> TritonCandidateProposal | None:
+        # The fused expert walk is defined by the FTT quantized dot
+        # primitives, so only the C++ backend owns a template for it.
+        if context.codegen_backend != "cpp":
+            return None
+        candidates = tuple(
+            context.configure_implementation(implementation)
+            for implementation in context.implementations(
+                "quantized_moe_decode", mode="decode"
+            )
+        )
+        if not candidates:
+            return None
+        return _proposal(candidates, context.choose_default("quantized_moe_decode", candidates))
+
+
 class GdnCandidateProvider:
     op_names = frozenset({
         "nn.gdn_convolution",
@@ -307,5 +326,6 @@ __all__ = [
     "GdnCandidateProvider",
     "GreedySampleCandidateProvider",
     "MatmulGluCandidateProvider",
+    "QuantizedMoeDecodeCandidateProvider",
     "RmsNormCandidateProvider",
 ]

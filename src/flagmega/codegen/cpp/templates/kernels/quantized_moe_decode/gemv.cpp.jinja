@@ -1,0 +1,103 @@
+// flagmega-kernel: quantized_moe_decode/gemv platform=generic
+#include <cmath>
+#include <ftt/quantized_ops.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "quantized_moe_decode" and call.variant == "gemv" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    auto *const ftt_source = {{ call.value | cppexpr }};
+    const float *const ftt_router = {{ call.router_weight | cppexpr }};
+    const auto *const ftt_gate = reinterpret_cast<const unsigned char *>({{ call.gate_weight | cppexpr }});
+    const auto *const ftt_up = reinterpret_cast<const unsigned char *>({{ call.up_weight | cppexpr }});
+    const auto *const ftt_down = reinterpret_cast<const unsigned char *>({{ call.down_weight | cppexpr }});
+    auto *const ftt_result = {{ call.result | cppexpr }};
+    // Decode runs one block, so CTA-shared scratch is a single instance.
+    __shared__ float ftt_moe_logits[{{ call.experts }}];
+    __shared__ float ftt_moe_scores[{{ call.top_k }}];
+    __shared__ ftt::dim_t ftt_moe_slots[{{ call.top_k }}];
+    __shared__ float ftt_moe_activated[{{ call.top_k }}][{{ call.intermediate }}];
+
+    // Phase A: router logits, one expert row per strided iteration.
+{{ entry.strided_loop("local_expert", call.experts) }} {
+        float ftt_moe_logit = 0.0f;
+        FTT_NO_UNROLL
+        for (ftt::dim_t ftt_moe_k = 0; ftt_moe_k < {{ call.hidden }}LL; ++ftt_moe_k)
+            ftt_moe_logit += ftt::to_float(ftt_source[ftt_moe_k]) * ftt_router[local_expert * {{ call.hidden }}LL + ftt_moe_k];
+        ftt_moe_logits[local_expert] = ftt_moe_logit;
+    }
+    ftt::arch::cta_sync();
+
+    // Phase B: softmax, top-k and the norm-top-k rescale on one thread.
+    if (ftt_thread == 0) {
+        float ftt_moe_maximum = ftt_moe_logits[0];
+        FTT_NO_UNROLL
+        for (ftt::dim_t ftt_moe_e = 1; ftt_moe_e < {{ call.experts }}LL; ++ftt_moe_e)
+            ftt_moe_maximum = ftt::max(ftt_moe_maximum, ftt_moe_logits[ftt_moe_e]);
+        float ftt_moe_denominator = 0.0f;
+        FTT_NO_UNROLL
+        for (ftt::dim_t ftt_moe_e = 0; ftt_moe_e < {{ call.experts }}LL; ++ftt_moe_e)
+            ftt_moe_denominator += expf(ftt_moe_logits[ftt_moe_e] - ftt_moe_maximum);
+        FTT_NO_UNROLL
+        for (ftt::dim_t ftt_moe_slot = 0; ftt_moe_slot < {{ call.top_k }}LL; ++ftt_moe_slot) {
+            ftt_moe_scores[ftt_moe_slot] = -1.0f;
+            ftt_moe_slots[ftt_moe_slot] = -1;
+        }
+        // Experts scan in ascending order and only a strictly larger score
+        // displaces an entry, so equal probabilities keep the lowest index.
+        FTT_NO_UNROLL
+        for (ftt::dim_t ftt_moe_e = 0; ftt_moe_e < {{ call.experts }}LL; ++ftt_moe_e) {
+            const float ftt_moe_probability = expf(ftt_moe_logits[ftt_moe_e] - ftt_moe_maximum) / ftt_moe_denominator;
+            if (ftt_moe_probability <= ftt_moe_scores[{{ call.top_k }} - 1]) {
+                continue;
+            }
+            ftt::dim_t ftt_moe_slot = {{ call.top_k }} - 1;
+            while (ftt_moe_slot > 0 && ftt_moe_scores[ftt_moe_slot - 1] < ftt_moe_probability) {
+                ftt_moe_scores[ftt_moe_slot] = ftt_moe_scores[ftt_moe_slot - 1];
+                ftt_moe_slots[ftt_moe_slot] = ftt_moe_slots[ftt_moe_slot - 1];
+                --ftt_moe_slot;
+            }
+            ftt_moe_scores[ftt_moe_slot] = ftt_moe_probability;
+            ftt_moe_slots[ftt_moe_slot] = ftt_moe_e;
+        }
+        float ftt_moe_selected = 0.0f;
+        FTT_NO_UNROLL
+        for (ftt::dim_t ftt_moe_slot = 0; ftt_moe_slot < {{ call.top_k }}LL; ++ftt_moe_slot)
+            ftt_moe_selected += ftt_moe_scores[ftt_moe_slot];
+        FTT_NO_UNROLL
+        for (ftt::dim_t ftt_moe_slot = 0; ftt_moe_slot < {{ call.top_k }}LL; ++ftt_moe_slot)
+            ftt_moe_scores[ftt_moe_slot] /= ftt_moe_selected;
+    }
+    ftt::arch::cta_sync();
+
+    // Phase C: the selected experts' fused gate/up GEMV.
+    const auto ftt_moe_prepared = ftt::quantized::prepare<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+        ftt_source, {{ call.hidden }}LL);
+{{ entry.strided_loop("local_expert_row", call.top_k * call.intermediate) }} {
+        const ftt::dim_t ftt_moe_slot = local_expert_row / {{ call.intermediate }};
+        const ftt::dim_t ftt_moe_row = local_expert_row % {{ call.intermediate }};
+        const ftt::dim_t ftt_moe_expert = ftt_moe_slots[ftt_moe_slot];
+        const auto *const ftt_moe_gate_row = ftt_gate + (ftt_moe_expert * {{ call.intermediate }} + ftt_moe_row) * {{ call.gate_row_bytes }}LL;
+        const auto *const ftt_moe_up_row = ftt_up + (ftt_moe_expert * {{ call.intermediate }} + ftt_moe_row) * {{ call.gate_row_bytes }}LL;
+        const float ftt_moe_gate = ftt::quantized::dot<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(ftt_moe_prepared, ftt_moe_gate_row, {{ call.hidden }}LL);
+        const float ftt_moe_up = ftt::quantized::dot<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(ftt_moe_prepared, ftt_moe_up_row, {{ call.hidden }}LL);
+        ftt_moe_activated[ftt_moe_slot][ftt_moe_row] = ftt::silu(ftt_moe_gate) * ftt_moe_up;
+    }
+    ftt::arch::cta_sync();
+
+    // Phase D: per-expert down projection and the weighted sum.
+{{ entry.strided_loop("local_hidden", call.hidden) }} {
+        float ftt_moe_output = 0.0f;
+        for (ftt::dim_t ftt_moe_slot = 0; ftt_moe_slot < {{ call.top_k }}LL; ++ftt_moe_slot) {
+            const ftt::dim_t ftt_moe_expert = ftt_moe_slots[ftt_moe_slot];
+            const auto *const ftt_moe_down_row = ftt_down + (ftt_moe_expert * {{ call.hidden }} + local_hidden) * {{ call.down_row_bytes }}LL;
+            ftt_moe_output += ftt_moe_scores[ftt_moe_slot]
+                * ftt::quantized::dot<ftt::quantized::encoding::{{ call.down_weight_encoding.lower() }}>(
+                    ftt_moe_activated[ftt_moe_slot], ftt_moe_down_row, {{ call.intermediate }}LL);
+        }
+        ftt_result[{{ call.destination_offset | cppexpr }} + local_hidden] = ftt::store_as(ftt_result, ftt_moe_output);
+    }
+}
+{% endif %}
+{% endfor %}

@@ -62,6 +62,7 @@ from flagmega.ir.ops.nn.kda_gated_step import KdaGatedStep
 from flagmega.ir.ops.nn.kda_input_projection import KdaInputProjection
 from flagmega.ir.ops.nn.partitioned_linear import PartitionedLinear
 from flagmega.ir.ops.nn.partitioned_block_scaled_linear import PartitionedBlockScaledLinear
+from flagmega.ir.ops.nn.quantized_moe_decode import QuantizedMoeDecode
 from flagmega.ir.ops.nn.l2_normalization import L2Normalization
 from flagmega.ir.ops.nn.layer_norm import LayerNorm
 from flagmega.ir.ops.nn.matmul_glu import MatMulGlu
@@ -1228,6 +1229,40 @@ class _nn:
             up_clamp=up_clamp,
             activation_quantization=activation_quantization,
             native_compute_profile=native_compute_profile,
+            name=name,
+            metadata=metadata,
+        )
+
+    @staticmethod
+    @_op_function(QuantizedMoeDecode)
+    def quantized_moe_decode(
+        value: Node,
+        router_weight: Node,
+        gate_weight: Node,
+        up_weight: Node,
+        down_weight: Node,
+        *,
+        top_k: int,
+        activation: str = "silu",
+        gate_weight_encoding: str | None = None,
+        up_weight_encoding: str | None = None,
+        down_weight_encoding: str | None = None,
+        name: str | None = None,
+        metadata: Metadata = None,
+    ) -> Node:
+        """Fused softmax top-k routing over packed 3D GGUF expert banks."""
+
+        return QuantizedMoeDecode.construct(
+            value,
+            router_weight,
+            gate_weight,
+            up_weight,
+            down_weight,
+            top_k=top_k,
+            activation=activation,
+            gate_weight_encoding=gate_weight_encoding,
+            up_weight_encoding=up_weight_encoding,
+            down_weight_encoding=down_weight_encoding,
             name=name,
             metadata=metadata,
         )

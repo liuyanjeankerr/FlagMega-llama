@@ -73,7 +73,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                           output.active, call.source_active,
                           call.k_predicate_redundant, call.source_offset,
                           [dict(weight="ftt_weight", offset=qkv_offset,
-                                quantization=call.weight_quantization,
+                                quantization=call.weight_quantization | default(none),
                                 scale_offset=call.weight_int8_scale_byte_offset | default(0),
                                 scale_row="(" ~ output.weight_group_start ~ "LL + qkv_n / "
                                           ~ call.n_lane ~ "LL) * " ~ call.weight_scale_group_rows

@@ -1,6 +1,35 @@
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 
+#include <ftt/phase_profile.h>
+
 static int ftt_selected_workers = {{ worker_count }};
+
+{# Diagnostics: per-site wall time accumulated by worker 0 (spans include the
+   joining barrier).  Enabled with FTT_CPU_SITE_PROFILE; dump via
+   flagmega_cpu_site_profile_dump() between launches. #}
+{% set ns = namespace(sites=[]) %}
+{% for definition in device_functions | default(()) %}
+{% for event in definition.schedule.consumer_events %}
+{% if event.kind in ("tir.kernel_call", "function_call") %}
+{% set name = event.symbol | replace("__consumer", "") %}
+{% if name not in ns.sites %}{% set ns.sites = ns.sites + [name] %}{% endif %}
+{% endif %}
+{% endfor %}
+{% endfor %}
+{% for event in entry_events %}
+{% if event.kind in ("tir.kernel_call", "function_call") %}
+{% set name = event.symbol | replace("__consumer", "") %}
+{% if name not in ns.sites %}{% set ns.sites = ns.sites + [name] %}{% endif %}
+{% endif %}
+{% endfor %}
+static double ftt_site_seconds[{{ ns.sites | length }}];
+static const char *const ftt_site_names[{{ ns.sites | length }}] = {
+{% for name in ns.sites %}    "{{ name }}",
+{% endfor %}};
+static const bool ftt_site_enabled = [] {
+    const char *value = std::getenv("FTT_CPU_SITE_PROFILE");
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+}();
 
 {# Every worker runs the whole event list inside one parallel region opened by
    `flagmega_launch`: one fork/join per launch instead of one per kernel event,
@@ -19,10 +48,22 @@ static int ftt_selected_workers = {{ worker_count }};
     if (ftt::arch::cpu_detail::launch_failed()) {
         return;
     }
+#if defined(_OPENMP)
+    const int ftt_site_thread = omp_get_thread_num();
+#else
+    const int ftt_site_thread = 0;
+#endif
 {% for event in events %}
 {% if event.kind == "tir.kernel_call" %}
 {% set joins = loop.last or loop.nextitem.kind == "barrier"
                 or (loop.nextitem.participation_active | default("True")) != (event.participation_active | default("True")) %}
+{% set site_name = event.symbol | replace("__consumer", "") %}
+    {
+    std::chrono::steady_clock::time_point ftt_site_t0;
+    const bool ftt_site_on = ftt_site_enabled && ftt_site_thread == 0;
+    if (ftt_site_on) {
+        ftt_site_t0 = ftt::arch::cpu_trace_clock();
+    }
     if ({{ event.participation_active | default("True") | cppexpr }}) {
         {{ event.symbol }}({{ event.arguments }});
 {% if joins %}
@@ -32,13 +73,27 @@ static int ftt_selected_workers = {{ worker_count }};
             return;
         }
     }
+    if (ftt_site_on) {
+        ftt_site_seconds[{{ ns.sites.index(site_name) }}] += ftt::arch::cpu_trace_seconds(ftt_site_t0);
+    }
+    }
 {% elif event.kind == "function_call" %}
 {% set callee_symbol = event.symbol | replace("__consumer", "") %}
+    {
+    std::chrono::steady_clock::time_point ftt_site_t0;
+    const bool ftt_site_on = ftt_site_enabled && ftt_site_thread == 0;
+    if (ftt_site_on) {
+        ftt_site_t0 = ftt::arch::cpu_trace_clock();
+    }
     if ({{ event.participation_active | default("True") | cppexpr }}) {
         {{ callee_symbol }}({{ event.arguments | cppargs }});
         if (ftt::arch::cpu_detail::launch_failed()) {
             return;
         }
+    }
+    if (ftt_site_on) {
+        ftt_site_seconds[{{ ns.sites.index(callee_symbol) }}] += ftt::arch::cpu_trace_seconds(ftt_site_t0);
+    }
     }
 {% elif event.kind == "barrier" %}
     // A device function's events are joined by the barriers above; its caller
@@ -117,6 +172,41 @@ extern "C" int flagmega_launch(void **arguments, void *stream) {
                      ftt::arch::cpu_detail::launch_status.load());
     }
     return ftt::arch::cpu_detail::launch_status.load();
+}
+
+extern "C" void flagmega_cpu_site_profile_dump(void) {
+    if (!ftt_site_enabled) {
+        std::fprintf(stderr, "[ftt-site] profiling disabled (set FTT_CPU_SITE_PROFILE=1)\n");
+        return;
+    }
+    double total = 0.0;
+    for (ftt::dim_t ftt_site = 0; ftt_site < {{ ns.sites | length }}LL; ++ftt_site) {
+        total += ftt_site_seconds[ftt_site];
+    }
+    for (ftt::dim_t ftt_site = 0; ftt_site < {{ ns.sites | length }}LL; ++ftt_site) {
+        if (ftt_site_seconds[ftt_site] <= 0.0) {
+            continue;
+        }
+        std::fprintf(stderr, "[ftt-site] %8.1f ms (%5.1f%%)  %s\n",
+                     ftt_site_seconds[ftt_site] * 1e3,
+                     ftt_site_seconds[ftt_site] / (total > 0.0 ? total : 1.0) * 100.0,
+                     ftt_site_names[ftt_site]);
+    }
+    std::fprintf(stderr, "[ftt-site] total %8.1f ms\n", total * 1e3);
+    for (const ftt::phase_profile::Series *ftt_phase_series =
+             ftt::phase_profile::registry_head.load(std::memory_order_acquire);
+         ftt_phase_series != nullptr; ftt_phase_series = ftt_phase_series->next) {
+        double ftt_phase_total = 0.0;
+        for (int ftt_phase = 0; ftt_phase < ftt_phase_series->phase_count; ++ftt_phase) {
+            ftt_phase_total += ftt_phase_series->seconds[ftt_phase];
+        }
+        std::fprintf(stderr, "[ftt-phase] %8.1f ms  %s", ftt_phase_total * 1e3, ftt_phase_series->symbol);
+        for (int ftt_phase = 0; ftt_phase < ftt_phase_series->phase_count; ++ftt_phase) {
+            std::fprintf(stderr, "  %s %.1f", ftt_phase_series->phase_names[ftt_phase],
+                         ftt_phase_series->seconds[ftt_phase] * 1e3);
+        }
+        std::fprintf(stderr, "\n");
+    }
 }
 
 extern "C" int flagmega_argument_count() { return {{ signature_arguments | length }}; }

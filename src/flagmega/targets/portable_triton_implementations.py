@@ -281,6 +281,14 @@ def portable_triton_implementation_model(
             contract={"weight_encoding": "gguf_native"},
         ),
         _implementation(
+            "tir.quantized_moe_decode.gemv",
+            "quantized_moe_decode",
+            "gemv",
+            {"elements_per_program": 256},
+            contract={"mode": "decode"},
+            facts={"portable_triton": True},
+        ),
+        _implementation(
             "tir.greedy_sample.distributed_argmax",
             "greedy_sample",
             "distributed_argmax",
@@ -2132,6 +2140,7 @@ def portable_triton_implementation_model(
         "block_fp8": ("tir.block_fp8.mma", "tir.block_fp8.simt", "tir.block_fp8.native_simt"),
         "interleaved_projection": ("tir.interleaved_projection.simt",),
         "matmul_glu": ("tir.matmul_glu.mma", "tir.matmul_glu.simt", "tir.matmul_glu.native_simt"),
+        "quantized_moe_decode": ("tir.quantized_moe_decode.gemv",),
         "greedy_sample": ("tir.greedy_sample.distributed_argmax",),
         "rms_norm": ("tir.rms_norm.local",),
         "norm_stats": (

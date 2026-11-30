@@ -32,7 +32,7 @@
 namespace ftt {
 namespace quantized {
 
-enum class encoding { iq4_xs, q4_k, q4_0, q4_1, q6_k };
+enum class encoding { iq4_xs, q4_k, q4_0, q4_1, q5_0, q6_k, q8_0 };
 
 FTT_DEVICE_INLINE unsigned int load_u16(const unsigned char *p) {
     return static_cast<unsigned int>(p[0]) |
@@ -68,12 +68,26 @@ FTT_DEVICE_INLINE float load_f16(const unsigned char *p) {
 
 template <encoding Format> FTT_DEVICE_INLINE constexpr int block_bytes() {
     return Format == encoding::iq4_xs ? 136 : Format == encoding::q4_k ? 144
-         : Format == encoding::q4_0 ? 18 : Format == encoding::q4_1 ? 20 : 210;
+         : Format == encoding::q4_0 ? 18 : Format == encoding::q4_1 ? 20
+         : Format == encoding::q5_0 ? 22 : Format == encoding::q8_0 ? 34 : 210;
 }
 
 template <encoding Format> FTT_DEVICE_INLINE constexpr int block_elements() {
-    return Format == encoding::q4_0 || Format == encoding::q4_1 ? 32 : 256;
+    return Format == encoding::q4_0 || Format == encoding::q4_1 || Format == encoding::q5_0
+               || Format == encoding::q8_0 ? 32 : 256;
 }
+
+#if defined(FTT_QUANTIZED_NEON)
+// Q5_0 packs the top bit of every 32-wide element group into four qh bytes:
+// element 8*j+i takes bit i of qh[j]. Lane i of the result is that bit as 0/1
+// (pair 0 serves elements 0..15, pair 1 elements 16..31).
+FTT_DEVICE_INLINE uint8x16_t q5_high_bits(const unsigned char *qh, int pair) {
+    static const int8x16_t shifts = {0, -1, -2, -3, -4, -5, -6, -7,
+                                     0, -1, -2, -3, -4, -5, -6, -7};
+    const uint8x16_t bytes = vcombine_u8(vdup_n_u8(qh[2 * pair]), vdup_n_u8(qh[2 * pair + 1]));
+    return vandq_u8(vshlq_u8(bytes, shifts), vdupq_n_u8(1));
+}
+#endif
 
 // GGML packs features 0..15 of a 32-wide group in the low nibbles, 16..31 in the high.
 FTT_DEVICE_INLINE unsigned int nibble(const unsigned char *payload, int lane) {
@@ -104,6 +118,14 @@ FTT_DEVICE_INLINE float decode(const unsigned char *row, dim_t feature) {
         return d * static_cast<float>(static_cast<int>(nibble(block + 2, lane)) - 8);
     } else if constexpr (Format == encoding::q4_1) {
         return d * static_cast<float>(nibble(block + 4, lane)) + load_f16(block + 2);
+    } else if constexpr (Format == encoding::q5_0) {
+        // d (2) | qh[4] (one top bit per element) | qs[16] (low nibbles).
+        const unsigned char *qh = block + 2;
+        const unsigned char *payload = block + 6;
+        const unsigned int high = (qh[lane / 8] >> (lane % 8)) & 1u;
+        return d * static_cast<float>(static_cast<int>(nibble(payload, lane) | (high << 4)) - 16);
+    } else if constexpr (Format == encoding::q8_0) {
+        return d * static_cast<float>(static_cast<signed char>(block[2 + lane]));
     } else if constexpr (Format == encoding::iq4_xs) {
         const unsigned int low = (block[4 + group / 2] >> (4 * (group % 2))) & 15;
         const unsigned int high = (load_u16(block + 2) >> (2 * group)) & 3;
@@ -392,6 +414,37 @@ FTT_DEVICE_INLINE float dot(const T *source, const unsigned char *row, dim_t k) 
             }
         }
     }
+    if constexpr (Format == encoding::q5_0 || Format == encoding::q8_0) {
+#if defined(FTT_QUANTIZED_NEON)
+        if constexpr (detail::neon_source<T>::supported) {
+            const dim_t complete = k > 0 ? k - k % 32 : 0;
+            float32x4_t sum = vdupq_n_f32(0.0f);
+            for (; feature < complete; feature += 32) {
+                const unsigned char *block = row + (feature / 32) * block_bytes<Format>();
+                const float d = load_f16(block);
+                const float32x4x4_t first = detail::neon_source<T>::load(source + feature);
+                const float32x4x4_t second = detail::neon_source<T>::load(source + feature + 16);
+                if constexpr (Format == encoding::q8_0) {
+                    const int8x16_t codes_low = vld1q_s8(reinterpret_cast<const signed char *>(block + 2));
+                    const int8x16_t codes_high = vld1q_s8(reinterpret_cast<const signed char *>(block + 18));
+                    sum = detail::neon_accumulate<false>(sum, codes_low, first, d, 0.0f);
+                    sum = detail::neon_accumulate<false>(sum, codes_high, second, d, 0.0f);
+                } else {
+                    const uint8x16_t high_low = q5_high_bits(block + 2, 0);
+                    const uint8x16_t high_high = q5_high_bits(block + 2, 1);
+                    const uint8x16_t packed = vld1q_u8(block + 6);
+                    const int8x16_t codes_low = vsubq_s8(vreinterpretq_s8_u8(vaddq_u8(
+                        vandq_u8(packed, vdupq_n_u8(15)), vshlq_n_u8(high_low, 4))), vdupq_n_s8(16));
+                    const int8x16_t codes_high = vsubq_s8(vreinterpretq_s8_u8(vaddq_u8(
+                        vshrq_n_u8(packed, 4), vshlq_n_u8(high_high, 4))), vdupq_n_s8(16));
+                    sum = detail::neon_accumulate<false>(sum, codes_low, first, d, 0.0f);
+                    sum = detail::neon_accumulate<false>(sum, codes_high, second, d, 0.0f);
+                }
+            }
+            accumulator += detail::neon_finish(sum);
+        }
+#endif
+    }
     if constexpr (Format == encoding::q6_k) {
         const dim_t complete = k > 0 ? k - k % 256 : 0;
         if (complete > 0) {
@@ -670,6 +723,36 @@ FTT_DEVICE_INLINE float32x4_t q4_accumulate(float32x4_t sums, const unsigned cha
     return vfmaq_f32(sums, value, weight);
 }
 
+// Q5_0/Q8_0's decoded levels are signed int8 (-16..15 / -128..127) with one
+// fp32 scale per 32-element block, so the SDOT products combine exactly like
+// Q4_0's: int32 dot, then d * activation scale.
+template <encoding Format, bool Sdot>
+FTT_TARGET_DOTPROD
+FTT_DEVICE_INLINE float32x4_t q5_q8_accumulate(float32x4_t sums, const unsigned char *block,
+                                               const signed char *values, const float *scales) {
+    int8x16_t codes_low;
+    int8x16_t codes_high;
+    if constexpr (Format == encoding::q8_0) {
+        codes_low = vld1q_s8(reinterpret_cast<const signed char *>(block + 2));
+        codes_high = vld1q_s8(reinterpret_cast<const signed char *>(block + 18));
+    } else {
+        const uint8x16_t high_low = q5_high_bits(block + 2, 0);
+        const uint8x16_t high_high = q5_high_bits(block + 2, 1);
+        const uint8x16_t packed = vld1q_u8(block + 6);
+        codes_low = vsubq_s8(vreinterpretq_s8_u8(vaddq_u8(
+            vandq_u8(packed, vdupq_n_u8(15)), vshlq_n_u8(high_low, 4))), vdupq_n_s8(16));
+        codes_high = vsubq_s8(vreinterpretq_s8_u8(vaddq_u8(
+            vshrq_n_u8(packed, 4), vshlq_n_u8(high_high, 4))), vdupq_n_s8(16));
+    }
+    const int8x16_t first = vld1q_s8(values);
+    const int8x16_t second = vld1q_s8(values + 16);
+    int32x4_t products = neon_product<Sdot>(vdupq_n_s32(0), codes_low, first);
+    products = neon_product<Sdot>(products, codes_high, second);
+    const float32x4_t weight = vmulq_n_f32(
+        vcvt_f32_f16(vld1_dup_f16(reinterpret_cast<const __fp16 *>(block))), scales[0]);
+    return vfmaq_f32(sums, vcvtq_f32_s32(products), weight);
+}
+
 // Exact int32 products per block, one fp32 scale per block. The k tail (only
 // reachable for Q6_K) falls back to the scalar decode times the int8 value.
 template <encoding Format, bool Sdot>
@@ -696,6 +779,18 @@ FTT_DEVICE_INLINE float dot_int8_products(const signed char *values, const float
             const unsigned char *block = row + (feature / 32) * block_bytes<Format>();
             sums[0] = q4_accumulate<Format, Sdot>(sums[0], block, values + feature,
                                                   scales + feature / 32, block_sums + feature / 32);
+        }
+    } else if constexpr (Format == encoding::q5_0 || Format == encoding::q8_0) {
+        for (; feature + 64 <= k; feature += 64) {
+            for (int part = 0; part < 2; ++part, slot ^= 1)
+                sums[slot] = q5_q8_accumulate<Format, Sdot>(sums[slot], row + (feature / 32) * block_bytes<Format>()
+                                                                + part * block_bytes<Format>(),
+                                                            values + feature + part * 32,
+                                                            scales + feature / 32 + part);
+        }
+        for (; feature < k; feature += 32, slot ^= 1) {
+            sums[slot] = q5_q8_accumulate<Format, Sdot>(sums[slot], row + (feature / 32) * block_bytes<Format>(),
+                                                        values + feature, scales + feature / 32);
         }
     } else {
         static_assert(Format == encoding::q6_k, "int8 activations serve Q4_0, Q4_1 and Q6_K");
@@ -746,7 +841,8 @@ inline float dot_int8(const signed char *values, const float *scales, const int3
 template <encoding Format, class T>
 FTT_DEVICE_INLINE prepared_source<T> prepare(const T *source, dim_t k) {
 #if defined(FTT_QUANTIZED_INT8)
-    if constexpr ((Format == encoding::q4_0 || Format == encoding::q4_1 || Format == encoding::q6_k)
+    if constexpr ((Format == encoding::q4_0 || Format == encoding::q4_1 || Format == encoding::q5_0
+                   || Format == encoding::q8_0 || Format == encoding::q6_k)
                   && detail::neon_source<T>::supported) {
         if (k > 0 && k % 32 == 0)
             return detail::quantize_row(source, k);
