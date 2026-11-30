@@ -833,6 +833,70 @@ inline float dot_int8(const signed char *values, const float *scales, const int3
                 : dot_int8_products<Format, false>(values, scales, block_sums, corrections, row, k);
 }
 
+// dot() against R consecutive same-stride weight rows at once, e.g. the 4-row
+// groups of the multi-row MoE kernels. The rows interleave inside the block
+// loop, so R independent per-lane accumulator chains overlap where one row's
+// serial chain exposed the block's latency, and every activation load serves
+// R rows. Per row the block order, the two per-lane fp32 accumulators and the
+// final horizontal reduce are exactly dot_int8_products's, so each row's
+// result is bit-identical to calling dot() on that row alone.
+template <encoding Format, int R, bool Sdot>
+FTT_TARGET_DOTPROD
+FTT_DEVICE_INLINE void dot_rows_products(const signed char *values, const float *scales,
+                                         const int32_t *block_sums, const unsigned char *rows,
+                                         dim_t row_stride, dim_t k, float *out) {
+    float32x4_t sums[R][2];
+    for (int r = 0; r < R; ++r) {
+        sums[r][0] = vdupq_n_f32(0.0f);
+        sums[r][1] = vdupq_n_f32(0.0f);
+    }
+    dim_t feature = 0;
+    for (; feature + 64 <= k; feature += 64) {
+        for (int r = 0; r < R; ++r) {
+            const unsigned char *block = rows + r * row_stride + (feature / 32) * block_bytes<Format>();
+            sums[r][0] = q4_accumulate<Format, Sdot>(sums[r][0], block, values + feature,
+                                                     scales + feature / 32, block_sums + feature / 32);
+            sums[r][1] = q4_accumulate<Format, Sdot>(sums[r][1], block + block_bytes<Format>(),
+                                                     values + feature + 32, scales + feature / 32 + 1,
+                                                     block_sums + feature / 32 + 1);
+        }
+    }
+    for (; feature < k; feature += 32) {
+        for (int r = 0; r < R; ++r) {
+            const unsigned char *block = rows + r * row_stride + (feature / 32) * block_bytes<Format>();
+            sums[r][0] = q4_accumulate<Format, Sdot>(sums[r][0], block, values + feature,
+                                                     scales + feature / 32, block_sums + feature / 32);
+        }
+    }
+    for (int r = 0; r < R; ++r)
+        out[r] = vaddvq_f32(sums[r][0]) + vaddvq_f32(sums[r][1]);
+}
+
+template <encoding Format, int R>
+FTT_TARGET_DOTPROD
+void dot_rows_sdot(const signed char *values, const float *scales, const int32_t *block_sums,
+                   const unsigned char *rows, dim_t row_stride, dim_t k, float *out) {
+    dot_rows_products<Format, R, true>(values, scales, block_sums, rows, row_stride, k, out);
+}
+
+template <encoding Format, int R>
+FTT_TARGET_DOTPROD
+inline void dot_rows_int8(const signed char *values, const float *scales, const int32_t *block_sums,
+                          const int32_t *corrections, const unsigned char *rows, dim_t row_stride,
+                          dim_t k, float *out) {
+    if constexpr (Format == encoding::q4_0 || Format == encoding::q4_1) {
+        static const bool sdot = sdot_available();
+        if (sdot)
+            dot_rows_sdot<Format, R>(values, scales, block_sums, rows, row_stride, k, out);
+        else
+            dot_rows_products<Format, R, false>(values, scales, block_sums, rows, row_stride, k, out);
+    } else {
+        for (int r = 0; r < R; ++r)
+            out[r] = dot_int8<Format>(values, scales, block_sums, corrections,
+                                      rows + r * row_stride, k);
+    }
+}
+
 } // namespace detail
 #endif
 
@@ -859,6 +923,65 @@ FTT_DEVICE_INLINE float dot(const prepared_source<T> &prepared, const unsigned c
                                         prepared.corrections, row, k);
 #endif
     return dot<Format>(prepared.source, row, k);
+}
+
+// dot() against R consecutive weight rows sharing one stride (a 4-row group of
+// the multi-row MoE kernels): every row's result equals
+// dot(prepared, rows + r * row_stride, k) bit for bit, the rows merely
+// interleave so their chains overlap. Formats outside the fast multi-row path
+// and a non-quantized activation fall back to the per-row forms.
+template <encoding Format, int R = 4, class T>
+FTT_DEVICE_INLINE void dot_rows(const prepared_source<T> &prepared, const unsigned char *rows,
+                                dim_t row_stride, dim_t k, float *out) {
+#if defined(FTT_QUANTIZED_INT8)
+    if (prepared.values) {
+        detail::dot_rows_int8<Format, R>(prepared.values, prepared.scales, prepared.block_sums,
+                                         prepared.corrections, rows, row_stride, k, out);
+        return;
+    }
+#endif
+    for (int r = 0; r < R; ++r)
+        out[r] = dot<Format>(prepared.source, rows + r * row_stride, k);
+}
+
+// The router phase: R fp32 weight rows against one activation, 16 elements per
+// step. The activation load serves all R rows and the rows' vfma chains
+// overlap; per row the accumulate order and the final horizontal reduce match
+// the single-row router loop this replaces, so a row's logit is unchanged.
+template <int R = 4, class T>
+FTT_DEVICE_INLINE void dot_rows_f32(const float *rows, dim_t row_stride, dim_t k, const T *source,
+                                    float *out) {
+#if defined(FTT_QUANTIZED_NEON)
+    if constexpr (detail::neon_source<T>::supported) {
+        float32x4_t sums[R];
+        for (int r = 0; r < R; ++r)
+            sums[r] = vdupq_n_f32(0.0f);
+        dim_t feature = 0;
+        for (; feature + 16 <= k; feature += 16) {
+            const float32x4x4_t value = detail::neon_source<T>::load(source + feature);
+            for (int r = 0; r < R; ++r) {
+                const float *row = rows + r * row_stride + feature;
+                sums[r] = vfmaq_f32(sums[r], value.val[0], vld1q_f32(row));
+                sums[r] = vfmaq_f32(sums[r], value.val[1], vld1q_f32(row + 4));
+                sums[r] = vfmaq_f32(sums[r], value.val[2], vld1q_f32(row + 8));
+                sums[r] = vfmaq_f32(sums[r], value.val[3], vld1q_f32(row + 12));
+            }
+        }
+        for (int r = 0; r < R; ++r)
+            out[r] = vaddvq_f32(sums[r]);
+        for (; feature < k; ++feature)
+            for (int r = 0; r < R; ++r)
+                out[r] += to_float(source[feature]) * rows[r * row_stride + feature];
+        return;
+    }
+#endif
+    for (int r = 0; r < R; ++r)
+        out[r] = 0.0f;
+    for (dim_t feature = 0; feature < k; ++feature) {
+        const float value = to_float(source[feature]);
+        for (int r = 0; r < R; ++r)
+            out[r] += value * rows[r * row_stride + feature];
+    }
 }
 
 } // namespace quantized

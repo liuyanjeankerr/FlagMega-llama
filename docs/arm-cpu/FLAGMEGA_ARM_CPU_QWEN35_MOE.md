@@ -9,11 +9,11 @@
 
 ## 1. 当前结论
 
-**FlagMega 全链路已扩展到 MoE + GDN 混合架构并闭环：GGUF → IR（新融合算子）→ C++ codegen → 单 DSO Artifact（rdata 19 GiB）→ runtime，生成质量门禁通过；routed_experts 内核静态化 + Phase D slot 并行后，同窗口暖跑 10.49–10.87 tok/s（~93–95 ms/token），对同 session 基线 8.18 tok/s 提速 28%（对历史最佳 9.42 提速 ~14%）；routed_experts 53.8 → 41.1 ms/token（-29%），缺口仍在该内核。后续 Phase D 全队按专家轮转协同流实测**对 D_down 无改善**（21.8 → 21.5 ms/token，2.4 GB/s 不变）——瓶颈不是流形状而是每行 dot 走 fp32 激活路径的开销（§5.2b），下一轮候选改为每 slot 量化一次激活走 int8 SDOT（预期 routed_experts 41 → ~27 ms/token）。**
+**FlagMega 全链路已扩展到 MoE + GDN 混合架构并闭环：GGUF → IR（新融合算子）→ C++ codegen → 单 DSO Artifact（rdata 19 GiB）→ runtime，生成质量门禁通过。多行交错内核（§5.5.1）落地后同窗口暖跑 **12.83 tok/s（~78 ms/token）**，对同 session 基线 10.49–10.87 提速 **+20%**；routed_experts 41.1 → 27.75 ms/token（**-32%**，D 相 -60%）。带宽诊断显示 routed C/D 与 lm_head 已贴 DRAM 墙（§5.5.1），dense 逐行内核的 dot_rows 推广实测无收益已回退（§5.5.2）；对 llama.cpp 差距收窄到 ~10.7%，下一轮主攻 GDN recurrent（16.01 ms/token，compute-bound，2× 空间）。**
 
 - 正确性口径（计划批准的决策）：35B 无 BF16 参照（板 30 GiB / Mac 16 GB 均放不下 ~70 GB BF16），以量化 checkpoint 为唯一 ground truth，生成质量 + 参照链路逐 token 对拍为门禁。
-- llama.cpp 基线已建立（§5.4）：板上最新版（aa631e0，含 `qwen35moe.cpp`）tg20 **14.36 ± 0.02 t/s**（8 线程同核同 GGUF）——我们当前 10.49–10.87 t/s **落后 ~31–37%**，该数字取代理论锚（24–30 tok/s）成为实际追赶目标；预装 cix 版（bld 5929）不支持 `qwen3_5_moe` 不可用。
-- 环境退化已定论（§5.3）：多个 19 GiB artifact 的 rdata 超出内存，切换 artifact 触发页缓存互逐，冷 artifact 的 decode 直接从盘补页（major fault ~19 万次/轮，吞吐 3.8–3.9 tok/s）；退出互踩（预热后）仍受 kswapd 持续回收压制（每轮扫描 2–3M 页），同 session 基线只能跑到 8.18。
+- llama.cpp 基线已建立（§5.4）：板上最新版（aa631e0，含 `qwen35moe.cpp`）tg20 **14.36 ± 0.02 t/s**（8 线程同核同 GGUF）——我们当前 12.83 t/s **落后 ~10.7%**（多行内核前为 ~31–37%），该数字是实际追赶目标；预装 cix 版（bld 5929）不支持 `qwen3_5_moe` 不可用。
+- 环境退化已定论（§5.3）：多个 19 GiB artifact 的 rdata 超出内存，切换 artifact 触发页缓存互逐，冷 artifact 的 decode 直接从盘补页（major fault ~19 万次/轮，吞吐 3.8–3.9 tok/s）；退出互踩（预热后）仍受 kswapd 持续回收压制。所有 A/B 必须同窗口交替且逐轮采集 `pgmajfault`，冷轮数据一律作废（§5.5.2 的对照轮亦受此干扰，已用 fault 分层过滤）。
 
 ## 2. 模型与检查点事实
 
@@ -219,15 +219,60 @@ routed_experts 11 处调用合计 986 ms（41.1 ms/token，旧基线 53.8 → **
 - 口径差备注：llama-cli 默认套 chat template（输出带 `[Start thinking]` 思考链），我们走 raw completion，生成文本不可逐 token 对拍；速率对照不受影响。
 - 复现：`taskset -c 0,1,6-11 ~/llama.cpp-src/build/bin/llama-bench -m $GGUF -p 0,128 -n 20 -t 8 -r 2`
 
+### 5.5 多行交错内核（dot_rows）落地：routed -32%、整链 +20%；dense 推广（S2a）证伪（2026-12-01）
+
+#### 5.5.1 Stage 1：quantized_moe_decode 三相多行化（`w35b-a3b-rows`，已采纳）
+
+改动（`quantized_ops.h` + `quantized_moe_decode/platforms/cpu_worker/gemv.cpp.jinja` + renderer 校验）：
+
+- `dot_rows<Format, R=4>`：同一 prepared 激活对 4 行权重交错点积；每行块序与双 fp32 向量累加器形态与逐行 `dot()` 完全一致 → **每行位级一致**。SDOT/widen 运行时分派，q4_0/q4_1 走 NEON 多行（每步 2 块 × 4 行 = 8 条独立链），其余编码内部自动逐行回退。
+- `dot_rows_f32<R=4>`：router fp32 权重 × 4 行，激活 16 元素一次加载复用。
+- A 相：router（fp32）→ `dot_rows_f32`；C 相：gate/up 各一次 `dot_rows`（4 行共享一次激活加载）；D 相：每 slot 先对激活 `prepare` 一次（每 worker 冗余，µs 级），再 `dot_rows`——即 §6 旧候选 (a) 的实现。B 相与 barrier/merge 结构不变。
+- renderer 对 experts/hidden/intermediate 加 %4 校验（不满足则 codegen 报错）。
+
+实测（§5.3 fault 纪律，同窗口暖跑）：
+
+| 指标 | static（前） | rows（后） |
+|---|---|---|
+| 整链吞吐 | 10.49–10.87 t/s | **12.83 t/s（+20%）** |
+| routed_experts | 41.1 ms/token | **27.75（-32%）** |
+| 其中 D_down | 21.5 | 8.6（**-60%**） |
+| 其中 C_gate_up | ~15.9 | 15.9（带宽受限持平，见下） |
+| 生成质量 | 连贯 | 连贯（20 步重复模式同旧形态） |
+
+带宽诊断（本轮关键转折）：对 C/D 相、router、lm_head 做流量核算，aggregate 带宽 **C 24.3 / D 22.6 / router 31 / lm_head 31 GB/s**——全部贴上这块板的 DRAM 墙（实测 ~21–31 GB/s）；单线程微基准 dot 与 dot_rows 在 cache 驻留下均 ~8.5 GB/s → **内核微架构已不是瓶颈，C/D 相是带宽墙**。每 token MoE 权重流 582 MB（41 层 × (C 9.44 + D 4.72 MB)）、lm_head Q6_K 417 MB、整链 ~1.3 GB/token。routed 41.1 → 27.75 中可再回收空间极小，原 Stage 2（packed 布局重排）预期收益作废。
+
+35B 站点分桶（rows，ms/token）：routed 27.75（A 2.73 / B 0.24 / C 15.9 / D 8.6 / merge 0.29）、GDN recurrent 16.01、lm_head 13.28、GDN in_proj 13.20、attention 其它 8.28、GDN out_proj 6.52。对照 llama.cpp 14.36 → 我们 12.83，差距从 ~31–37% 收窄到 **~10.7%**。
+
+#### 5.5.2 S2a：dot_rows 推广到 dense 逐行内核（`w35b-a3b-rows2`，已回退）
+
+思路：把同一机制推广到 `block_fp8`（in_proj_qkv/in_proj_z/attention o 投影等逐行 GEMV）与 `matmul_glu`（shared_gate_up）的 cpu_worker 模板——4 行组 + 组掩码收集 + 组基行偏移（`local_n_offsets` shadow 组基行号代入行偏移表达式）+ 按掩码位写回；renderer 仅对 Q4_0/Q4_1 且 N%4==0 启用 `row_groups`。本地 22 用例（含 N=4 掩码组形态）+ 板端 22 用例全过，生成形态验证无误。
+
+**实测零收益/净负面，已全部回退。** 同窗口 profile 对照（rows 12.74 / rows2 12.39 t/s，fault +879/+1536）：
+
+| 站点（编码） | rows | rows2 | 备注 |
+|---|---|---|---|
+| in_proj_qkv（Q4_0，组形态生效） | 8.62 | 9.25（+7%） | 净负面 |
+| in_proj_z（Q4_0，生效） | 4.63 | 4.80（+4%） | 净负面 |
+| attention_output（Q4_0，生效） | 1.43 | 1.60（+12%） | 净负面 |
+| out_proj（Q4_0+**Q8_0** 混合，仅 Q4_0 部分生效） | 6.54 | 6.60（+1%） | ≈对照组 |
+| out_proj 之外的 Q8_0/Q5_0/Q6_K（k/v/shared/down/logits） | — | — | 组形态未启用，纯对照组 +1–3% |
+
+两条结论：
+
+1. **多行交错对 dense GEMV 站点无收益**——MoE C/D 相 -32%/-60% 的收益机制（每行 2 块 in flight → 8 条链）在 dense 站点不成立，说明这些站点的瓶颈不是每行 dot 依赖链（可能是 OMP 任务粒度、DRAM row-buffer 行为或算术吞吐，未继续深挖）。in_proj_qkv 组形态零收益本身就是反证。
+2. **编码分布比预设不同**：out_proj 主投影 / k / v / shared_gate_up / shared_down / logits 是 **Q8_0/Q5_0/Q6_K**，Q4_0 只占 in_proj_qkv/z、attention o 投影等。若未来重试 dense 多行，方向应是 Q8_0 多行内核（无 nibble 拆包、更简单），但预期收益需先单独微基准验证。
+
+回退范围：两个模板（block_fp8 / matmul_glu）、renderer `row_groups` 字段、测试字段全部恢复 HEAD；`quantized_ops.h` 的 `dot_rows` 保留（MoE 在用）。板端已同步回退；`w35b-a3b-rows2` artifact 保留在板上但作废。
+
 ## 6. 已知问题与剩余工作
 
-1. **routed_experts 带宽利用率**（41.1 ms/token 中预计 ~30 ms 可回收）：dynamic 调度锁争用嫌疑**已排除**（静态化 + slot 并行后 +28%）；**流形状假设已证伪**（全队按专家轮转协同流对 D_down 零改善，§5.2b）——瓶颈定位为每行 dot 的 fp32 激活路径开销。下一轮候选按优先级：(a) Phase D 每 slot 对激活 `prepare` 一次 + prepared dot 走 int8 SDOT（镜像 C，预期 routed_experts 41 → ~27 ms/token）；(b) GDN recurrent / lm_head；(c) rdata 专家交错布局（违反基线文档 §2.2"不解量化、不重排"，仅作后备）。
-2. **llama.cpp 基线已建立**（§5.4）：llama.cpp tg20 **14.36 t/s** vs 我们 10.49–10.87 → **落后 ~31–37%**；实际追赶目标从理论锚改为 14.4 t/s（69.6 ms/token）。下一轮候选按优先级：(a) Phase D 每 slot 对激活 `prepare` 一次 + prepared dot 走 int8 SDOT（镜像 C，预期 routed_experts 41 → ~27 ms/token）；(b) GDN recurrent / lm_head；(c) rdata 专家交错布局（违反基线文档 §2.2"不解量化、不重排"，仅作后备）。
-3. **GDN recurrent（14.7 ms/token）与 lm_head（11.3 ms/token）**：下一批优化目标，均未动过。
-4. ~~环境退化定论~~：已定论为多 artifact 页缓存互逐（§5.3），A/B 纪律已加入 pgmajfault 采集；影响已波及 llama.cpp 单进程跑（§5.4）。
-5. **prefill 口径**：同基线文档 §6.1（逐 token 重读权重，无批量行向融合）。
-6. **本地 Mac 测试环境**：`PYTHONPATH=fmstub` + `FLAGMEGA_TRITON_DIR` 可跑 `test_native_quantized_kernels.py`，但该文件全量跑在 `test_native_decoders_match_gguf_reference_layout` 处 abort（HEAD 版本同样崩，跨用例交互，与 35B 线改动无关）；板上同文件 43 通过 + 3 个 int8 用例编译失败（测试命令缺 dotprod `-march` 标志，既有问题）。
-7. **git**：35B 线全部改动（`checkpoint.py`、`importer/qwen3_5_moe/gguf.py`、`ir/ops/nn/quantized_moe_decode.py`、quantized_moe_decode/GDN 等模板、站点画像/分相基础设施、`q4real.py`、本文档）+ 1.7B 配套改动（cascade 行并行、packed k-major GEMV、int8 激活、Q5_0/Q8_0 编码表）已随本次提交入库（`scratch_qtest/` 除外）。
+1. ~~routed_experts~~：**已完成**（§5.5.1：多行交错内核 + D 相 prepare-once，41.1 → 27.75 ms/token，C/D 相已贴 DRAM 墙，无廉价剩余空间）。
+2. **下一轮主攻：GDN recurrent（16.01 ms/token）**——未动过；站点分桶显示其 compute-bound（权重流仅 ~MB 级而耗时 16 ms），2× 以上空间。其次 lm_head（13.28，Q6_K 31 GB/s 已贴墙，只能降流量或换形态）、GDN in_proj（13.20，Q4_0 组形态已试无收益 §5.5.2——需先诊断真实瓶颈再动手）。
+3. **dense 逐行内核教训**（§5.5.2）：dot_rows 推广实测净负面已回退；重试前必须先单独微基准定位这些站点的真实瓶颈（OMP 粒度 / row-buffer / 算术吞吐候选），方向若成立应做 Q8_0 多行（out_proj/k/v/shared 系列均为 Q8_0/Q5_0）。
+4. **prefill 口径**：同基线文档 §6.1（逐 token 重读权重，无批量行向融合）。llama.cpp pp128 30.67 t/s，我们无对应物。
+5. **本地 Mac 测试环境**：`PYTHONPATH=fmstub` + `FLAGMEGA_TRITON_DIR` 可跑 `test_native_quantized_kernels.py` 子集（`-k` 选择），但该文件全量跑在 `test_native_decoders_match_gguf_reference_layout` 处 abort（HEAD 既有，跨用例交互）；板上同文件 43 通过 + 3 个 int8 用例编译失败（测试 harness 编译 flag 缺 dotprod `-march`，既有问题）。
+6. **git**：35B 线全部改动（`checkpoint.py`、`importer/qwen3_5_moe/gguf.py`、`ir/ops/nn/quantized_moe_decode.py`、quantized_moe_decode/GDN 等模板、站点画像/分相基础设施、`q4real.py`、本文档）+ 1.7B 配套改动 + 本轮多行内核（§5.5.1）已随本次提交入库（`scratch_qtest/` 除外）。
 
 ## 7. 复现命令（本日全部实际执行过）
 
@@ -289,7 +334,9 @@ taskset -c 0,1,6-11 ~/llama.cpp-src/build/bin/llama-bench -m $GGUF -p 0,128 -n 2
   - `w35b-a3b-moe2`：chunk=64/32/8 + 画像模板（未定论，已被 static 取代）；
   - `w35b-a3b-static`：Phase A/C `static_loop` + Phase D slot 并行 + `ftt_moe_partial` 归并 + `FTT_MOE_PHASE_MARK` 分相计时；同窗口暖跑 **10.49–10.87 tok/s（当前最优实测）**（§5.1/§5.2b 数据来源）；
   - `w35b-a3b-costream`：Phase D 改全队按专家轮转协同流（§5.2b）——实测对 D_down 无改善（21.8 → 21.5 ms/token），与 static 等同；该形态已保留为模板当前形态（代码更简单，且下轮 prepare-once 优化与形态无关）。
-- **模板形态备注**：仓库/板端 `gemv.cpp.jinja` 当前为协同流形态；`w35b-a3b-static` artifact 由旧形态（slot 并行）构建，两 artifact 可复现 §5.2b 对照。
+  - `w35b-a3b-rows`：**多行交错内核（§5.5.1）**，当前最优实测 **12.83 tok/s**；模板/内核/renderer 状态与仓库工作树一致。
+  - `w35b-a3b-rows2`：dense 逐行内核 dot_rows 推广（§5.5.2）——实测零收益/净负面，**代码已回退，artifact 作废**（保留在板上供复查）。
+- **模板形态备注**：仓库/板端 `quantized_moe_decode/platforms/cpu_worker/gemv.cpp.jinja` 当前为多行交错形态（§5.5.1，`w35b-a3b-rows`）；`w35b-a3b-static`/`costream` artifact 由旧形态构建，可复现 §5.2b 对照。dense 模板（block_fp8 / matmul_glu）保持逐行形态（§5.5.2 证伪后回退）。
 - **检查点**：GGUF `/home/radxa/models/qwen35-35b-a3b-gguf/Qwen3.5-35B-A3B-Q4_0.gguf`（20,836,243,264 字节）；tokenizer `/home/radxa/models/qwen35-35b-a3b`。
 - **llama.cpp 基线构建**：源码 `/home/radxa/llama.cpp-src`（commit aa631e0，2026-11-30），`build/`（Release，gcc 12.2，默认配置含 dotprod 探测）；二进制 `build/bin/{llama-cli,llama-bench}`；预装 `/usr/share/cix/bin/llama-cli`（bld 5929）不支持 `qwen3_5_moe`。
 - **执行策略**：`cpu-worker/v1`，worker=8；编译 flags 同基线文档 §4.1（`-march=armv8-a -fopenmp -ffp-contract=off -DFTT_CPU_NO_SVE_DOT -DFTT_CPU_INT8_ACTIVATIONS`）。

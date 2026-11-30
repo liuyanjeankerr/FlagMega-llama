@@ -1440,6 +1440,11 @@ def _quantized_moe_decode_call(raw) -> dict[str, object]:
         raise CodegenError("TIR QuantizedMoeDecode down rows must be whole packed blocks.")
     if any(not _moe_contiguous_strides(binding["abi"]) for binding in (gate, up, down, router)):
         raise CodegenError("TIR QuantizedMoeDecode expert banks must be row-contiguous.")
+    if experts % 4 or hidden % 4 or intermediate % 4:
+        raise CodegenError(
+            "TIR QuantizedMoeDecode requires experts/hidden/intermediate divisible by 4 "
+            "for the cpu-worker multi-row kernel."
+        )
     context = {
         "value": _pointer(value),
         "router_weight": _pointer(router),
@@ -1453,6 +1458,9 @@ def _quantized_moe_decode_call(raw) -> dict[str, object]:
         "hidden": hidden,
         "gate_row_bytes": gate_row_bytes,
         "down_row_bytes": down_row_bytes,
+        "router_groups": experts // 4,
+        "gateup_groups": top_k * intermediate // 4,
+        "hidden_groups": hidden // 4,
         "destination_offset": emit_local_scalar_offset(result["abi"], ("0", "0")),
         "weight_encoding": gate_encoding,
         "down_weight_encoding": down_encoding,

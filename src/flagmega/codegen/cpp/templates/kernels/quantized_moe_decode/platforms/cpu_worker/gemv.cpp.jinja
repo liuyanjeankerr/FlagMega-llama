@@ -53,37 +53,19 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         ftt_phase_last = ftt_phase_now;                                                                \
     }
 
-    // Phase A: router logits, one expert row per iteration.  Rows are
+    // Phase A: router logits, 4 expert rows per iteration.  One 64-byte fp32
+    // row segment serves all 4 rows, and the rows' vfma chains overlap where
+    // the single-row loop exposed one serial chain per row.  Rows are
     // uniform-cost, so `schedule(static)` gives every worker one contiguous
     // 32-row block of the router matrix (one stream, no dispatch queue; the
     // dynamic queue serialises every worker's first visit on one lock).
-{{ entry.static_loop("local_expert", call.experts) }}
-        const float *const ftt_moe_router_row = ftt_router + local_expert * {{ call.hidden }}LL;
-        float ftt_moe_logit = 0.0f;
-#if defined(FTT_QUANTIZED_NEON)
-        {
-            float32x4_t ftt_moe_router_sum = vdupq_n_f32(0.0f);
-            for (ftt::dim_t ftt_moe_k = 0; ftt_moe_k < {{ call.hidden }}LL; ftt_moe_k += 16) {
-                const uint16x8x2_t ftt_moe_halves = vld1q_u16_x2(
-                    reinterpret_cast<const unsigned short *>(ftt_source + ftt_moe_k));
-                const float32x4x4_t ftt_moe_value = {
-                    vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_low_u16(ftt_moe_halves.val[0])), 16)),
-                    vreinterpretq_f32_u32(vshlq_n_u32(vmovl_high_u16(ftt_moe_halves.val[0]), 16)),
-                    vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_low_u16(ftt_moe_halves.val[1])), 16)),
-                    vreinterpretq_f32_u32(vshlq_n_u32(vmovl_high_u16(ftt_moe_halves.val[1]), 16))};
-                ftt_moe_router_sum = vfmaq_f32(ftt_moe_router_sum, ftt_moe_value.val[0], vld1q_f32(ftt_moe_router_row + ftt_moe_k));
-                ftt_moe_router_sum = vfmaq_f32(ftt_moe_router_sum, ftt_moe_value.val[1], vld1q_f32(ftt_moe_router_row + ftt_moe_k + 4));
-                ftt_moe_router_sum = vfmaq_f32(ftt_moe_router_sum, ftt_moe_value.val[2], vld1q_f32(ftt_moe_router_row + ftt_moe_k + 8));
-                ftt_moe_router_sum = vfmaq_f32(ftt_moe_router_sum, ftt_moe_value.val[3], vld1q_f32(ftt_moe_router_row + ftt_moe_k + 12));
-            }
-            ftt_moe_logit = vaddvq_f32(ftt_moe_router_sum);
-        }
-#else
-        FTT_NO_UNROLL
-        for (ftt::dim_t ftt_moe_k = 0; ftt_moe_k < {{ call.hidden }}LL; ++ftt_moe_k)
-            ftt_moe_logit += ftt::to_float(ftt_source[ftt_moe_k]) * ftt_moe_router_row[ftt_moe_k];
-#endif
-        ftt_moe_logits[local_expert] = ftt_moe_logit;
+{{ entry.static_loop("local_router_group", call.router_groups) }}
+        float ftt_moe_group_logits[4];
+        ftt::quantized::dot_rows_f32(ftt_router + local_router_group * 4 * {{ call.hidden }}LL,
+                                     {{ call.hidden }}LL, {{ call.hidden }}LL, ftt_source,
+                                     ftt_moe_group_logits);
+        for (int ftt_moe_i = 0; ftt_moe_i < 4; ++ftt_moe_i)
+            ftt_moe_logits[local_router_group * 4 + ftt_moe_i] = ftt_moe_group_logits[ftt_moe_i];
     }
 {{ entry.team_barrier() }}
     FTT_MOE_PHASE_MARK(0)
@@ -131,52 +113,66 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.team_barrier() }}
     FTT_MOE_PHASE_MARK(1)
 
-    // Phase C: the selected experts' fused gate/up GEMV.  The activation row
-    // is quantized once and shared by every expert row of this call.
-    // `schedule(static)` with 8 workers hands each worker one contiguous
-    // 512-row block, i.e. exactly one expert: a single 590 KB gate stream and
-    // a single 590 KB up stream per worker, no dispatch queue.
+    // Phase C: the selected experts' fused gate/up GEMV, 4 rows per iteration.
+    // The activation row is quantized once and shared by every expert row of
+    // this call.  Each 4-row group stays inside one slot (intermediate % 4 ==
+    // 0), so one expert's gate stream and one up stream serve the whole
+    // group.  `schedule(static)` with 8 workers hands each worker one
+    // contiguous 512-row block, i.e. exactly one expert: a single 590 KB gate
+    // stream and a single 590 KB up stream per worker, no dispatch queue.
     const auto ftt_moe_prepared = ftt::quantized::prepare<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
         ftt_source, {{ call.hidden }}LL);
-{{ entry.static_loop("local_expert_row", call.top_k * call.intermediate) }}
-        const ftt::dim_t ftt_moe_slot = local_expert_row / {{ call.intermediate }};
-        const ftt::dim_t ftt_moe_row = local_expert_row % {{ call.intermediate }};
+{{ entry.static_loop("local_gateup_group", call.gateup_groups) }}
+        const ftt::dim_t ftt_moe_base = local_gateup_group * 4;
+        const ftt::dim_t ftt_moe_slot = ftt_moe_base / {{ call.intermediate }}LL;
+        const ftt::dim_t ftt_moe_row = ftt_moe_base % {{ call.intermediate }}LL;
         const ftt::dim_t ftt_moe_expert = ftt_moe_slots[ftt_moe_slot];
-        const auto *const ftt_moe_gate_row = ftt_gate + (ftt_moe_expert * {{ call.intermediate }} + ftt_moe_row) * {{ call.gate_row_bytes }}LL;
-        const auto *const ftt_moe_up_row = ftt_up + (ftt_moe_expert * {{ call.intermediate }} + ftt_moe_row) * {{ call.gate_row_bytes }}LL;
-        const float ftt_moe_gate = ftt::quantized::dot<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(ftt_moe_prepared, ftt_moe_gate_row, {{ call.hidden }}LL);
-        const float ftt_moe_up = ftt::quantized::dot<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(ftt_moe_prepared, ftt_moe_up_row, {{ call.hidden }}LL);
-        ftt_moe_activated[ftt_moe_slot][ftt_moe_row] = ftt::silu(ftt_moe_gate) * ftt_moe_up;
+        float ftt_moe_gates[4];
+        float ftt_moe_ups[4];
+        ftt::quantized::dot_rows<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+            ftt_moe_prepared,
+            ftt_gate + (ftt_moe_expert * {{ call.intermediate }} + ftt_moe_row) * {{ call.gate_row_bytes }}LL,
+            {{ call.gate_row_bytes }}LL, {{ call.hidden }}LL, ftt_moe_gates);
+        ftt::quantized::dot_rows<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+            ftt_moe_prepared,
+            ftt_up + (ftt_moe_expert * {{ call.intermediate }} + ftt_moe_row) * {{ call.gate_row_bytes }}LL,
+            {{ call.gate_row_bytes }}LL, {{ call.hidden }}LL, ftt_moe_ups);
+        for (int ftt_moe_i = 0; ftt_moe_i < 4; ++ftt_moe_i)
+            ftt_moe_activated[ftt_moe_slot][ftt_moe_row + ftt_moe_i] =
+                ftt::silu(ftt_moe_gates[ftt_moe_i]) * ftt_moe_ups[ftt_moe_i];
     }
 {{ entry.team_barrier() }}
     FTT_MOE_PHASE_MARK(2)
 
-    // Phase D: the team co-streams each selected expert's down matrix in
-    // turn -- every worker takes one adjacent slice of the same expert's
-    // hidden rows, so the memory controller sees one contiguous 590 KB
-    // stream at a time.  Measured on the O6N this is neutral versus the
-    // slot-parallel form (one expert per worker): D_down stayed at
-    // ~21.5-21.8 ms/token, ~2.4 GB/s aggregate, in both shapes, and the
-    // per-layer D_down/C_gate_up ratio sits at a uniform 1.5-1.8 -- so D is
-    // not stream-shape bound.  The dominant cost is per-row dot overhead:
-    // these dots run the fp32 activation path (2048 rows per worker per
-    // token per layer, 512 elements each) where Phase C prepares the
-    // activation once and rides int8 SDOT (512 rows, 2048 elements).
-    // Matching C's per-element cost would put D near ~7 ms/token; preparing
-    // the activation once per slot is the next candidate.  Partials stay
-    // slot-major, so the merge below is unchanged; each worker's row slice
-    // is disjoint per slot, so the per-slot worksharing loops are `nowait`
-    // and the single barrier before the merge covers all slots.  Every
-    // worker reads each slot's 2 KB activation row once per slot; Phase C's
-    // barrier already published it.
+    // Phase D: each selected expert's down GEMV, 4 rows per iteration.  The
+    // slot's activated row (512 floats, 2 KB) is quantized once per slot --
+    // every worker repeats that microsecond-scale prepare on its own
+    // thread_local copy -- so the down dots ride the same int8 SDOT path as
+    // Phase C instead of the raw fp32 unpack path that measured ~1.6x its
+    // per-element cost, and the 4-row interleave then overlaps 4 independent
+    // dot chains where the single-row loop exposed one serial chain per row.
+    // The team still co-streams each slot's expert in turn: every worker
+    // takes one adjacent slice of the same expert's hidden rows, one
+    // contiguous stream per slot.  Partials stay slot-major, so the merge
+    // below is unchanged; each worker's group slice is disjoint per slot, so
+    // the per-slot worksharing loops are `nowait` and the single barrier
+    // before the merge covers all slots.  Every worker reads each slot's
+    // 2 KB activation row once per slot; Phase C's barrier already published
+    // it.
     for (ftt::dim_t ftt_moe_slot = 0; ftt_moe_slot < {{ call.top_k }}LL; ++ftt_moe_slot) {
         const ftt::dim_t ftt_moe_expert = ftt_moe_slots[ftt_moe_slot];
         const float ftt_moe_score = ftt_moe_scores[ftt_moe_slot];
-{{ entry.static_loop("local_hidden", call.hidden) }}
-        const auto *const ftt_moe_down_row = ftt_down + (ftt_moe_expert * {{ call.hidden }} + local_hidden) * {{ call.down_row_bytes }}LL;
-        ftt_moe_partial[ftt_moe_slot][local_hidden] = ftt_moe_score
-            * ftt::quantized::dot<ftt::quantized::encoding::{{ call.down_weight_encoding.lower() }}>(
-                ftt_moe_activated[ftt_moe_slot], ftt_moe_down_row, {{ call.intermediate }}LL);
+        const auto ftt_moe_slot_prepared = ftt::quantized::prepare<ftt::quantized::encoding::{{ call.down_weight_encoding.lower() }}>(
+            ftt_moe_activated[ftt_moe_slot], {{ call.intermediate }}LL);
+{{ entry.static_loop("local_hidden_group", call.hidden_groups) }}
+        float ftt_moe_downs[4];
+        ftt::quantized::dot_rows<ftt::quantized::encoding::{{ call.down_weight_encoding.lower() }}>(
+            ftt_moe_slot_prepared,
+            ftt_down + (ftt_moe_expert * {{ call.hidden }} + local_hidden_group * 4) * {{ call.down_row_bytes }}LL,
+            {{ call.down_row_bytes }}LL, {{ call.intermediate }}LL, ftt_moe_downs);
+        for (int ftt_moe_i = 0; ftt_moe_i < 4; ++ftt_moe_i)
+            ftt_moe_partial[ftt_moe_slot][local_hidden_group * 4 + ftt_moe_i] =
+                ftt_moe_score * ftt_moe_downs[ftt_moe_i];
     }
     }
 {{ entry.team_barrier() }}
