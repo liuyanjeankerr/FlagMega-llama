@@ -157,7 +157,7 @@ worst relative logits difference = 0.02738405850524969
 ## 6. 已知问题与剩余工作
 
 1. **整批 prefill**（最大性能缺口，6.6 倍）：当前 CPU 模板对 M 行逐行串行、每行重读一遍权重；需要行方向复用权重的向量化内核（一次权重流量服务多个 token）。BF16 线的批量 prefill 已有 IR/运行时/CLI 接口（`--prefill-artifact`），但同样因逐行重读而更慢，保持显式可选。
-2. **代码无版本控制**：本地工作副本不是 git 仓库，板端靠 scp 同步；版本状态目前只能靠快照目录（`~/baai/work/flagmega-arm-snapshots/2026-11-28-f0afd9e5-w8-ropebar/`）和逐文件校验和倒推。应以板上已验证状态为初始提交建立 git。
+2. **git 已建立（2026-11-30）**：本地工作副本已初始化为 git 仓库（`git init` + 初始提交 `5a95dab`，9745 个文件，含上述本地实验文件，均在提交信息中注明）。后续板端改动应经本地提交后再同步（或板端直接建仓），不再依赖快照目录倒推版本。
 3. **本地未上板、未验证的实验代码**：本地副本比板端多两处互相配套的改动——`primitive_ops.h` 的 `cascade_row_scratch`/`cpu_cascade_row_partials`（行并行 cascade）和 `norm_stats/platforms/cpu_worker/local.cpp.jinja` 的并行分支。从未在板上构建测试，且含全局共享可变 scratch（依赖"每 launch 单 kernel 活跃"的假设），启用前必须板端验证；不启用则应删除。
 4. **遗留重复文件**：板上 `ftt/include/quantized_ops.h` 与本地 `ftt/quantized_ops.h` 均为无引用副本（真正被 `<ftt/quantized_ops.h>` 编译的是两边一致的 `ftt/include/ftt/quantized_ops.h`），应清理。
 5. **BF16 线合流**：BF16 线的数值门禁方法学仍是资产；其 opt-v1 性能数据已过期，且其 Artifact 在新数值契约下需重建。两条线共享 `codegen/cpp`，合流前须先在 BF16 全模型门禁上复验 Q4 线改动。
@@ -193,7 +193,7 @@ taskset -c 0,1,6-11 /usr/share/cix/bin/llama-bench \
 ## 8. 版本状态与指纹
 
 - **板端有效实现**：`/home/radxa/flagmega-arm-q4_0/python/triton/flagmega/codegen/cpp/`（与 w8-ropebar 快照一致，w8-attn 模板已含其中）。
-- **本地工作副本**：`~/baai/work/flagmega-arm/`，与板端逐文件校验一致，**例外**为 §6.3、§6.4 所列的本地实验/遗留文件。
+- **本地工作副本**：`~/baai/work/flagmega-arm/`，git 仓库（初始提交 `5a95dab`，2026-11-30），与板端逐文件校验一致，**例外**为 §6.3、§6.4 所列的本地实验/遗留文件。
 - **基线 Artifact**：`~/q4_0-real/w8-attn/artifact`，rdata SHA-256 前缀 `81e7bb95f7b6e8ee`，nbytes 1,050,671,104；执行策略 `cpu-worker/v1`，worker 上限 8；构建命令见 §4.1。
-- **代码快照**：`~/baai/work/flagmega-arm-snapshots/2026-11-28-f0afd9e5-w8-ropebar/`（codegen 全量 + 41 个改动文件清单 + 板端 q4real/q4bench 脚本）。
 - **BF16 线已归档并从板上清理（2026-11-30）**：opt-v1 与 baseline-scratch 两个代码副本已打包至 `~/baai/work/flagmega-arm-snapshots/flagmega-arm-opt-v1-20261130.tar.gz`（43 MB）和 `baseline-scratch-20261130.tar.gz`（24 MB）；板上 BF16 诊断 Artifact 大文件（rdata 镜像、.pt 快照）与 `opt-v1-artifacts` 已删除，共释放约 237 GB；诊断目录中仅保留同名 JSON/日志小文件（约 550 MB）作历史证据。清理后 Q4 线经冒烟复测无损（decode 34.09 tok/s、加载 2.13 s）。板上 BF16 线尚未合流的独有改动（编译器家族准入、mmap 流式加载、BF16 行向量化/BFDOT）只存在于上述两个归档中，合流时从归档取。
+- **Mac 侧已清理（2026-11-30）**：`~/baai/work/` 下删除了 11-26 优化会话的产物（`fm-opt-scratch/`、`fm-opt-venv/`、9 个 `fm-opt-*.txt` 日志、`flagmega-arm-pre-opt-20261126.tar.gz` 部分备份）及已淘汰的 `FlagMega_ARM_CPU_优化汇报_20261129.md`；w8-ropebar 快照目录在 git 初始提交后删除（板上 `~/flagmega-arm-q4_0` 仍保留同状态完整副本）。现仅存：`flagmega-arm/`（工作副本+git）、`flagmega-arm-snapshots/`（两个 20261130 归档 tarball）、`FLAGMEGA_ARM_CPU_CURRENT_STATUS.md`（历史证据，已加淘汰横幅）。
