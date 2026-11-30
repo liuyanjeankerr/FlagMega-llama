@@ -11,6 +11,11 @@ from flagmega.targets.base import (
     target_backend_of,
     target_names,
 )
+from flagmega.targets.cpu_aarch64 import (
+    CpuAarch64Capability,
+    CpuAarch64Machine,
+    CpuAarch64Target,
+)
 from flagmega.targets.nvidia_sm90 import NvidiaSm90Target, NvidiaSm90TargetNtt, Sm90Capability
 from flagmega.targets.nvidia_sm120 import NvidiaSm120Target, NvidiaSm120TargetFtt, NvidiaSm120Machine, Sm120Capability
 from flagmega.targets.ntt import NttTarget
@@ -37,6 +42,7 @@ register_target(IluvatarBiV150Target())
 register_target(NvidiaSm89Target())
 register_target(AmdGfx1100Target())
 register_target(AmdGfx1201Target())
+register_target(CpuAarch64Target())
 
 # The other graph backend of each target, selected explicitly with
 # CompileOptions.target_backend / --target-backend. The defaults above stay
@@ -48,6 +54,11 @@ register_target_variant("amd-gfx1100", "ntt", AmdGfx1100TargetNtt)
 register_target_variant("amd-gfx1201", "ntt", AmdGfx1201TargetNtt)
 
 __all__ = [
+    "AmdGfx1100Target",
+    "AmdGfx1201Target",
+    "CpuAarch64Capability",
+    "CpuAarch64Machine",
+    "CpuAarch64Target",
     "IluvatarBiV150Capability",
     "IluvatarBiV150Machine",
     "IluvatarBiV150Target",

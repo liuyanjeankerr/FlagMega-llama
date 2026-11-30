@@ -22,7 +22,17 @@ def gather_reduce_qkv_statistics_call(raw):
         raise CodegenError("Fused QKV statistics require three typed logical views.")
     views = tuple({**dict(source), "abi": _logical_view_abi(source["abi"], field)}
                   for source, field in zip(partials, logical.fields, strict=True))
-    return _encode_qkv_rope_with_cache(raw, *views, partial_sources=partials)
+    partial = tuple(
+        isinstance(source["abi"].get("distributed_type"), Mapping)
+        and source["abi"]["distributed_type"].get("partial") is not None
+        for source in partials
+    )
+    if any(partial) and not all(partial):
+        raise CodegenError("Fused QKV inputs must agree on partial-owner storage.")
+    return _encode_qkv_rope_with_cache(
+        raw, *views, partial_sources=partials if all(partial) else None,
+        inline_stats=True,
+    )
 
 
 def _dense_strides(shape):

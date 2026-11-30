@@ -1,0 +1,24 @@
+// flagmega-kernel: block_fp8/simt platform=cpu_worker
+#include <ftt/quantized_ops.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "block_fp8" and call.variant == "simt" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates(worker=true) }}
+{{ entry.worker_identity() }}
+    auto *const ftt_source = {{ call.value | cppexpr }};
+    auto *const ftt_weight = {{ call.weight | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+    const auto ftt_prepared = ftt::quantized::prepare<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+        ftt_source, {{ call.k }}LL);
+{{ entry.static_loop("local_n_offsets", call.local_n_capacity) }} {
+        if (!({{ call.n_mask | cppexpr }})) continue;
+        const auto *row = reinterpret_cast<const unsigned char *>(ftt_weight)
+            + ({{ call.weight_row_offset | cppexpr }});
+        const float accumulator = ftt::quantized::dot<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+            ftt_prepared, row, {{ call.k }}LL);
+        ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, accumulator);
+    }
+}
+{% endif %}
+{% endfor %}

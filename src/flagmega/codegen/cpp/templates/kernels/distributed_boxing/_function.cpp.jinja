@@ -2,8 +2,13 @@
 {% for call in render_calls %}
 {% if call.family == "distributed_boxing" and call.variant == distributed_boxing_variant %}
 static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{% if distributed_boxing_worker | default(false) %}
+{{ entry.mesh_coordinates(worker=true) }}
+{{ entry.worker_identity() }}
+{% else %}
 {{ entry.mesh_coordinates() }}
 {{ entry.thread_identity() }}
+{% endif %}
 {% for leaf in call.leaves %}
 {% if leaf.reduction %}
 {# Partial-owner reduction: sum one logical element across the owners that

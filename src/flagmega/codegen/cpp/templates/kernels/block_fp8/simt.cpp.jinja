@@ -16,7 +16,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         if (!({{ call.n_mask | cppexpr }})) continue;
         const auto *row = reinterpret_cast<const unsigned char *>(ftt_weight)
             + ({{ call.weight_row_offset | cppexpr }});
-        const float accumulator = ftt::quantized::dot<ftt::quantized::encoding::{{ "iq4_xs" if call.weight_encoding == "IQ4_XS" else "q4_k" }}>(
+        const float accumulator = ftt::quantized::dot<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
             ftt_source, row, {{ call.k }}LL);
         ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, accumulator);
     }

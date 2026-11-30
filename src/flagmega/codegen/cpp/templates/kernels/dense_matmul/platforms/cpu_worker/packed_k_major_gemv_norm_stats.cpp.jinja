@@ -1,0 +1,89 @@
+// flagmega-kernel: dense_matmul/packed_k_major_gemv_norm_stats platform=cpu_worker
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "dense_matmul" and call.variant == "packed_k_major_gemv_norm_stats" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates(worker=true) }}
+{{ entry.worker_identity() }}
+    auto *const ftt_source = {{ call.source | cppexpr }};
+    auto *const ftt_weight = {{ call.weight | cppexpr }};
+    auto *const ftt_residual = {{ call.residual | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+    auto *const ftt_stats = {{ call.stats | cppexpr }};
+{% if call.local_m_capacity | default(1) != 1 %}
+    // One token row per iteration; every statistic is one row's own RMS.
+    for (ftt::dim_t dense_local_m = 0;
+         dense_local_m < {{ call.local_m_capacity }}LL; ++dense_local_m) {
+{% endif %}
+{% call entry.packed_rows("dense", "dense_local_n_offsets", "dense_local_k_offsets",
+                          "dense_global_n", call.global_n,
+                          "dense_global_k", call.global_k, call.local_n_capacity,
+                          call.local_k_capacity, call.weight_k_lane,
+                          call.result_active, call.source_active,
+                          call.k_predicate_redundant, call.source_offset,
+                          [dict(weight="ftt_weight", offset=call.weight_offset,
+                                quantization=call.weight_quantization,
+                                scale_offset=call.weight_int8_scale_byte_offset | default(0),
+                                scale_row="dense_global_n")]) %}
+        for (int dense_i = 0; dense_i < 4; ++dense_i) {
+            if (!((dense_row_mask >> dense_i) & 1u)) {
+                continue;
+            }
+            const ftt::dim_t dense_local_n_offsets = dense_row + dense_i;
+            const ftt::dim_t dense_global_n = {{ call.global_n | cppexpr }};
+            (void)dense_global_n;
+            const float dense_accumulator = dense_sums0[dense_i];
+            const float dense_residual_loaded =
+                ftt::to_float(ftt_residual[{{ call.residual_offset | cppexpr }}]);
+            const float dense_residual = {{ 'dense_residual_loaded' | cppcasts(call.addend_cast_types | default(())) }};
+            const float dense_projection = {{ 'dense_accumulator' | cppcasts((call.projection_type | default('tl.bfloat16'),)) }};
+            if ({{ call.result_writer_active | cppexpr }}) {
+                ftt_result[{{ call.result_offset | cppexpr }}] =
+                    ftt::store_as(ftt_result, dense_projection + dense_residual);
+            }
+        }
+{% endcall +%}
+{{ "\n" }}{{ entry.team_barrier() }}
+    if (ftt_thread == 0 && ({{ call.stats_writer_active | cppexpr }})) {
+{% if call.cpp_source_base is defined %}
+{% set guarded = ((call.result_active ~ " and (" ~ call.result_writer_active ~ ")")) | replace("dense_local_n_offsets", "0") %}
+        auto dense_stats_value_at =
+            [&](ftt::dim_t dense_local_n_offsets) -> float {
+            const ftt::dim_t dense_global_n = {{ call.global_n | cppexpr }};
+            (void)dense_global_n;
+            if (!({{ call.result_active | cppexpr }})
+                || !({{ call.result_writer_active | cppexpr }})) {
+                return 0.0f;
+            }
+            return ftt::to_float(
+                ftt_result[{{ call.result_offset | cppexpr }}]);
+        };
+        const float dense_stats_square_sum = ({{ guarded | cppexpr }})
+            ? ftt::cpu_cascade_sum_squares(
+                  {{ call.local_n_capacity }}LL, ftt_result + {{ call.cpp_source_base | cppexpr }})
+            : ftt::cpu_cascade_sum_squares(
+                  {{ call.local_n_capacity }}LL, dense_stats_value_at);
+{% else %}
+        auto dense_stats_value_at =
+            [&](ftt::dim_t dense_local_n_offsets) -> float {
+            const ftt::dim_t dense_global_n = {{ call.global_n | cppexpr }};
+            (void)dense_global_n;
+            if (!({{ call.result_active | cppexpr }})
+                || !({{ call.result_writer_active | cppexpr }})) {
+                return 0.0f;
+            }
+            return ftt::to_float(
+                ftt_result[{{ call.result_offset | cppexpr }}]);
+        };
+        const float dense_stats_square_sum = ftt::cpu_cascade_sum_squares(
+            {{ call.local_n_capacity }}LL, dense_stats_value_at);
+{% endif %}
+        ftt_stats[{{ call.stats_offset | cppexpr }}] =
+            ftt::store_as(ftt_stats, dense_stats_square_sum);
+    }
+{% if call.local_m_capacity | default(1) != 1 %}
+    }
+{% endif %}
+}
+{% endif %}
+{% endfor %}

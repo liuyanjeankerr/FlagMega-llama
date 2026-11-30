@@ -6,6 +6,13 @@
 #include <ftt/ftt.h>
 #include <ftt/runtime.h>
 #include <cstdint>
+{% if cpu_attention_diagnostic %}
+static ftt::bfloat16_t _ftt_attention_diagnostic[{{ cpu_attention_diagnostic.capacity }}];
+static ftt::bfloat16_t _ftt_after_attention_diagnostic[{{ cpu_attention_diagnostic.capacity }}];
+static ftt::bfloat16_t _ftt_post_norm_diagnostic[{{ cpu_attention_diagnostic.capacity }}];
+static ftt::bfloat16_t _ftt_gate_up_diagnostic[{{ cpu_attention_diagnostic.gate_up_capacity }}];
+static thread_local bool _ftt_attention_diagnostic_active = false;
+{% endif %}
 {% if distributed_entry and platform != "nvidia" %}
 
 // Grid-barrier arrival counters. Declared before the kernel templates because
@@ -13,16 +20,35 @@
 //
 // The Triton backend gets its counters from Triton's compiler-owned global
 // scratch, which the FlagMega runtime allocates and zeroes per launch (see
-// runtime/prepared.py). A C++ package has no such allocator, so they live here:
-// zero-initialized at module load, and `grid_barrier` only ever increments, so
-// successive launches keep working without a reset.
+// runtime/prepared.py). A C++ package has no such allocator, so they live here.
+// The CPU launch shim clears them before each serialized launch; other targets
+// retain the monotonic counter protocol.
 //
 // Slot 0 is the whole-grid barrier; the rest are one slot per axis-group
 // instance, indexed by FTT_BARRIER_GROUP_*_SLOT.
 __device__ unsigned int _ftt_grid_barrier_counters[{{ grid_barrier_counter_slots }}];
 {% endif %}
 {% if sme_arena_elems %}
-
+{% if platform == "cpu" %}
+// Shared staging arena for SME weight prefetch.
+//
+// One arena rather than a buffer per kernel. Every device function is inlined
+// into a single megakernel, so every shared declaration is co-resident and
+// the target's per-block shared-memory budget applies to their sum.
+//
+// The sites run in sequence separated by grid barriers, so they can share
+// storage. Sized for the largest single consumer and indexed by each kernel's
+// own tile/slot arithmetic. Other shared consumers reuse it only after their
+// preceding schedule barrier; the renderer checks the resulting byte budget.
+//
+// CPU emulation: `__shared__` is per-CTA on the device, so each emulated
+// block gets its own slice of the pool and every access routes through this
+// per-thread base pointer, which the host shim points at the thread's block
+// before the call. The TLS pointer decays exactly like the array in the
+// reinterpret/index expressions the kernels use.
+ftt::bfloat16_t _ftt_sme_arena_pool[{{ grid_total_blocks }}][{{ sme_arena_elems }}];
+thread_local ftt::bfloat16_t *_ftt_sme_arena = nullptr;
+{% else %}
 // Shared staging arena for SME weight prefetch.
 //
 // One arena rather than a buffer per kernel. Every device function is inlined
@@ -34,6 +60,7 @@ __device__ unsigned int _ftt_grid_barrier_counters[{{ grid_barrier_counter_slots
 // own tile/slot arithmetic. Other shared consumers reuse it only after their
 // preceding schedule barrier; the renderer checks the resulting byte budget.
 __shared__ ftt::bfloat16_t _ftt_sme_arena[{{ sme_arena_elems }}];
+{% endif %}
 {% endif %}
 {% for kernel_template in kernel_templates %}
 {% include kernel_template %}

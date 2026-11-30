@@ -287,6 +287,7 @@ class TritonTirLoweringPolicy:
             "target_implementation_model": dict(
                 target.triton_implementation_model.snapshot()
             ),
+            **getattr(target, "execution_metadata", lambda: {})(),
             "codegen_template_target": {
                 "platform": target.codegen_platform,
                 "architecture": target.codegen_architecture,

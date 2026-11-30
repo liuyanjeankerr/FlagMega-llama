@@ -18,8 +18,8 @@
    renderer's address expressions are shared between the two backends and name
    it directly -- see `codegen/cpp/expressions.py`. #}
 
-{% macro mesh_coordinates() -%}
-    const ftt::dim_t block_index = ftt::arch::block_id();
+{% macro mesh_coordinates(worker=false) -%}
+    const ftt::dim_t block_index = {% if worker %}0{% else %}ftt::arch::block_id(){% endif %};
     (void)block_index;
 {% set effective_mesh_rank = mesh_rank | default(mesh_hierarchy | length) %}
 {% set effective_mesh_levels = mesh_levels | default("b" * effective_mesh_rank) %}
@@ -63,6 +63,16 @@
     const ftt::dim_t ftt_threads = {{ block_threads }};
 {%- endmacro %}
 
+{% macro worker_identity() -%}
+#if defined(_OPENMP)
+    const ftt::dim_t ftt_thread = omp_get_thread_num();
+    const ftt::dim_t ftt_threads = omp_get_num_threads();
+#else
+    const ftt::dim_t ftt_thread = 0;
+    const ftt::dim_t ftt_threads = 1;
+#endif
+{%- endmacro %}
+
 {# The strided walk described above.  `induction` is the Triton name the
    renderer's expressions use for this loop's index. #}
 {% macro strided_loop(induction, capacity) -%}
@@ -74,6 +84,43 @@
     for (ftt::dim_t {{ induction }} = ftt_thread; {{ induction }} < {{ capacity }}LL;
          {{ induction }} += ftt_threads)
 {% endif %}
+{%- endmacro %}
+
+{# A `strided_loop` for worker iterations of equal nominal cost on unequal
+   cores: dynamic scheduling lets fast threads take over the tail of slow
+   ones.  The loop must be reached by every worker; `continue` is allowed. #}
+{# `nowait` throughout: every kernel call is followed by an explicit barrier
+   in the call graph, so the loop's own barrier would only be a second one. #}
+{% macro dynamic_loop(induction, capacity, chunk=1) %}
+#if defined(_OPENMP)
+#pragma omp for schedule(dynamic, {{ chunk }}) nowait
+    for (ftt::dim_t {{ induction }} = 0; {{ induction }} < {{ capacity }}LL; ++{{ induction }}) {
+#else
+    for (ftt::dim_t {{ induction }} = ftt_thread; {{ induction }} < {{ capacity }}LL;
+         {{ induction }} += ftt_threads) {
+#endif
+{%- endmacro %}
+
+{# The worker team's rendezvous between events (see `cpu_detail::team_barrier`). #}
+{% macro team_barrier() -%}
+#if defined(_OPENMP)
+    ftt::arch::cpu_detail::team_barrier();
+#endif
+{%- endmacro %}
+
+{# A `strided_loop` over worker iterations of equal nominal cost on cores that
+   stream at the same rate.  Fixed equal partitions cost one barrier and no
+   queue: the dynamic queue of `dynamic_loop` serialises every worker's first
+   visit on one lock, which stalls the memory bus at the start of each event.
+   The loop must be reached by every worker; `continue` is allowed. #}
+{% macro static_loop(induction, capacity) %}
+#if defined(_OPENMP)
+#pragma omp for schedule(static) nowait
+    for (ftt::dim_t {{ induction }} = 0; {{ induction }} < {{ capacity }}; ++{{ induction }}) {
+#else
+    for (ftt::dim_t {{ induction }} = ftt_thread; {{ induction }} < {{ capacity }};
+         {{ induction }} += ftt_threads) {
+#endif
 {%- endmacro %}
 
 {# Device-function signature.  A pointer parameter carries the element type the
@@ -108,9 +155,10 @@
     ftt::arch::grid_barrier(
         ftt_grid_barrier + {{ grid_barrier_group_bases[group.key][0] }}
             + FTT_BARRIER_GROUP_{{ group.key }}_SLOT,
-        {{ group.shape | join(" * ") }});
+        {{ group.shape | join(" * ") }}{% if platform == "cpu" %},
+        {{ grid_barrier_group_bases[group.key][0] }} + FTT_BARRIER_GROUP_{{ group.key }}_SLOT{% endif %});
 {%- else %}
-    ftt::arch::grid_barrier(ftt_grid_barrier, {{ grid_total_blocks }});
+    ftt::arch::grid_barrier(ftt_grid_barrier, {{ grid_total_blocks }}{% if platform == "cpu" %}, 0{% endif %});
 {%- endif %}
 {%- endmacro %}
 
@@ -163,4 +211,113 @@ static FTT_DEVICE void {{ call.symbol }}({{ device_signature(call) }}) {
     const ftt::dim_t FTT_BARRIER_GROUP_{{ group.key }}_SLOT = 0;
 {% endif %}
 {% endfor %}
+{%- endmacro %}
+
+{# Row groups of four for the cpu-worker packed k-major GEMV kernels.
+   `ftt::cpu_detail::PackedDot` keeps the scalar model's serial k chain per
+   row and puts four rows in the vector lanes; rows that do not line up with
+   their weight run take the scalar path inside the same call.
+
+   The caller's block runs once per group, inside the row loop, with
+   `PREFIX_row` (first row), `PREFIX_row_mask` (bit i: row i is active) and
+   `PREFIX_sums<dot>[i]` in scope.  A dot is `{name, weight, offset}`: a weight
+   pointer and its renderer offset expression.  Every expression is evaluated
+   with the renderer's own induction names, so the scalar and vector paths
+   share one address formula.
+
+   A dot with `quantization == "int8"` reads its weights through
+   `PackedDotInt8` instead: the same slot expression addresses int8 bytes,
+   `scale_offset` is the byte offset of the FP32 row scales from the weight
+   pointer and `scale_row` names the row whose scale applies; it may use the
+   dot's own `global_n`. #}
+{% macro packed_rows(prefix, n_induction, k_induction, global_n, global_n_expr,
+                    global_k, global_k_expr, capacity, k_capacity, lane,
+                    result_active, source_active,
+                    redundant, source_offset, dots, remap=false,
+                    canonical_group_stride=0, group_stride=0) -%}
+    const ftt::dim_t {{ prefix }}_groups = ({{ capacity }}LL + 3) / 4;
+#if defined(_OPENMP)
+    // Dynamic over row groups: every group costs the same, so a fast core takes
+    // more of them and a little core does not hold the event's tail.  Chunks
+    // shrink as the event grows to keep the queue visits a small fraction.
+#pragma omp for schedule(dynamic, (int)({{ prefix }}_groups / (16 * ftt_threads) + 1)) nowait
+    for (ftt::dim_t {{ prefix }}_group = 0;
+         {{ prefix }}_group < {{ prefix }}_groups; ++{{ prefix }}_group) {
+#else
+    for (ftt::dim_t {{ prefix }}_group = ftt_thread;
+         {{ prefix }}_group < {{ prefix }}_groups; {{ prefix }}_group += ftt_threads) {
+#endif
+        const ftt::dim_t {{ prefix }}_row = {{ prefix }}_group * 4;
+        unsigned {{ prefix }}_row_mask = 0u;
+        for (ftt::dim_t {{ n_induction }} = {{ prefix }}_row;
+             {{ n_induction }} < {{ prefix }}_row + 4 && {{ n_induction }} < {{ capacity }}LL;
+             ++{{ n_induction }}) {
+            const ftt::dim_t {{ global_n }} = {{ global_n_expr | cppexpr }};
+            (void){{ global_n }};
+            if ({{ result_active | cppexpr }}) {
+                {{ prefix }}_row_mask |= 1u << ({{ n_induction }} - {{ prefix }}_row);
+            }
+        }
+        if ({{ prefix }}_row_mask == 0u) {
+            continue;
+        }
+{% for dot in dots %}
+{% set weight_at %}
+            [&](ftt::dim_t {{ n_induction }}, ftt::dim_t {{ k_induction }}) -> ftt::dim_t {
+                const ftt::dim_t {{ global_n }} = {{ global_n_expr | cppexpr }};
+                const ftt::dim_t {{ global_k }} = {{ global_k_expr | cppexpr }};
+                (void){{ global_n }};
+                (void){{ global_k }};
+                ftt::dim_t {{ prefix }}_weight_offset = {{ dot.offset | cppexpr }};
+{% if remap %}
+                {{ prefix }}_weight_offset =
+                    (({{ prefix }}_weight_offset % {{ canonical_group_stride }}LL)
+                        / {{ group_stride }}LL)
+                    * {{ canonical_group_stride }}LL
+                    + ({{ prefix }}_weight_offset / {{ canonical_group_stride }}LL)
+                        * {{ group_stride }}LL
+                    + {{ prefix }}_weight_offset % {{ group_stride }}LL;
+{% endif %}
+                return {{ prefix }}_weight_offset;
+            },
+{% endset %}
+{% set source_at %}
+            [&](ftt::dim_t {{ k_induction }}) -> ftt::dim_t {
+                return {{ source_offset | cppexpr }};
+            },
+{% endset %}
+{% set source_active_check %}
+            [&](ftt::dim_t {{ k_induction }}) -> bool {
+                return {{ source_active | cppexpr }};
+            },
+{% endset %}
+{% if dot.quantization == "int8" %}
+        const ftt::cpu_detail::PackedDotInt8 {{ prefix }}_dot{{ loop.index0 }}(
+            reinterpret_cast<const unsigned char *>({{ dot.weight }}), ftt_source,
+            {{ dot.scale_offset }}LL,
+            {{ weight_at }}
+            {{ source_at }}
+            {{ source_active_check }}
+            {{ "true" if redundant else "false" }},
+            [&](ftt::dim_t {{ n_induction }}) -> ftt::dim_t {
+                const ftt::dim_t {{ global_n }} = {{ global_n_expr | cppexpr }};
+                return {{ dot.scale_row }};
+            });
+{% else %}
+        const ftt::cpu_detail::PackedDot {{ prefix }}_dot{{ loop.index0 }}(
+            {{ dot.weight }}, ftt_source,
+            {{ weight_at }}
+            {{ source_at }}
+            {{ source_active_check }}
+            {{ "true" if redundant else "false" }});
+{% endif %}
+        float {{ prefix }}_sums{{ loop.index0 }}[4];
+        {{ prefix }}_dot{{ loop.index0 }}.run(
+            {{ prefix }}_row,
+            {{ capacity }}LL - {{ prefix }}_row >= 4 ? 4 : (int)({{ capacity }}LL - {{ prefix }}_row),
+            {{ prefix }}_row_mask, {{ k_capacity }}LL, {{ lane | default(16) }}LL,
+            {{ prefix }}_sums{{ loop.index0 }});
+{% endfor %}
+        {{ caller() }}
+    }
 {%- endmacro %}

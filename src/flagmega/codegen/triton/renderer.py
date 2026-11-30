@@ -75,6 +75,11 @@ def render_triton_package(
         required = call.get("facts", {}).get("required_codegen_backend")
         if required is not None and required != "triton":
             raise CodegenError(f"Selected implementation {call.get('implementation')!r} requires codegen backend {required!r}.")
+        unsupported = call.get("weight_encoding")
+        if (call.get("family") in {"block_fp8", "matmul_glu", "embedding"}
+                and unsupported not in (None, "IQ4_XS", "Q4_K")):
+            raise CodegenError("Triton kernels implement native GGUF IQ4_XS/Q4_K rows only; "
+                               f"{call.get('family')} {unsupported} rows require the cpp codegen backend.")
     prepared = spec.prepare(descriptor, RENDERER_VERSION) if spec.prepare is not None else descriptor
     source = spec.render(prepared, RENDERER_VERSION)
     source_path = destination / "generated_kernels.py"

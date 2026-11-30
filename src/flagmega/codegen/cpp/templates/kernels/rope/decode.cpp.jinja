@@ -19,10 +19,14 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                 ? -rope_partner : rope_partner;
             const float rope_cos = ftt::to_float(rope_cosine[{{ call.cosine_offset | cppexpr }}]);
             const float rope_sin = ftt::to_float(rope_sine[{{ call.sine_offset | cppexpr }}]);
-            // Both products round to FP32 before the add, as in the semantic
-            // RoPE implementation; NVCC must not contract these into an FMA.
+            // Both products round to FP32 before the add; do not contract into FMA.
+#if defined(__CUDA_ARCH__)
             const float rope_cos_product = __fmul_rn(rope_value, rope_cos);
             const float rope_sin_product = __fmul_rn(rope_rotated, rope_sin);
+#else
+            const volatile float rope_cos_product = rope_value * rope_cos;
+            const volatile float rope_sin_product = rope_rotated * rope_sin;
+#endif
             rope_value = rope_cos_product + rope_sin_product;
         }
         rope_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(rope_result, rope_value);

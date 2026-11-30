@@ -5,8 +5,7 @@
             const auto a=ftt::load_run<8>(act+u*32);
             const auto w=ftt::load_run<8>(&buf[warp][cur+u][lane*8]);
             const int s={{ "u" if kv else "u%2" }};
-            FTT_UNROLL
-            for(int p=0;p<4;p++)partial[s]=ftt::dot2_step(w,a,p,partial[s]);
+            partial[s]=ftt::dot_run(w,a,partial[s]);
         }
         act+=128;
 {% endmacro %}

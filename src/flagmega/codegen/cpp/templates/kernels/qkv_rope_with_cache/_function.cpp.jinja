@@ -1,6 +1,7 @@
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 {% for call in render_calls %}
-{% if call.family == "qkv_rope_with_cache" and call.variant == "decode" %}
+{% set qkv_rope_family = qkv_rope_family | default("qkv_rope_with_cache") %}
+{% if call.family == qkv_rope_family and call.variant == "decode" %}
 {# Q/K normalization + RoPE + KV cache write, fused.
 
    Q and K share the whole body and differ only in their destination: Q writes
@@ -14,10 +15,21 @@
    The rotation pairs `x[i]` with its partner at `partner_offset`, which the
    renderer computes -- it is Qwen3's half-split convention, where the partner
    of lane i is lane i + rotary_dim/2, not the adjacent lane. The sign flip
-   applies to the first half only. #}
+   applies to the first half only.
+
+   The `gather_reduce_qkv_rope_with_cache` family reuses this body through
+   the `qkv_rope_family` include parameter: its distributed form reads
+   owner-strided fp32 partials instead of the fused projection's direct
+   output, and reduces the row statistic inline (see the partial branches
+   below). #}
 static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{% if qkv_rope_worker | default(false) %}
+{{ entry.mesh_coordinates(worker=true) }}
+{{ entry.worker_identity() }}
+{% else %}
 {{ entry.mesh_coordinates() }}
 {{ entry.thread_identity() }}
+{% endif %}
     auto *const ftt_sequence_lengths = {{ call.sequence_lengths | cppexpr }};
     auto *const ftt_block_table = {{ call.block_table | cppexpr }};
     auto *const ftt_kv_cache = {{ call.kv_cache | cppexpr }};
@@ -29,13 +41,18 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         qkv_cache_position % {{ call.block_size }}LL;
     const ftt::dim_t qkv_cache_physical_block =
         static_cast<ftt::dim_t>(ftt_block_table[qkv_cache_logical_block]);
-    (void)qkv_cache_block_offset;
-    (void)qkv_cache_physical_block;
+{# The plain form has no cross-thread exchange before its first loop: the row
+   statistics it reads are published by the previous event's barrier. #}
+{% if (qkv_rope_worker | default(false)) and qkv_rope_family != "qkv_rope_with_cache" %}
+{{ entry.team_barrier() }}
+{% endif %}
 {% for head in (call.q, call.k) %}
 {% set prefix = "qkv_q" if loop.first else "qkv_k" %}
     {
         auto *const ftt_{{ prefix }}_input = {{ head.input | cppexpr }};
+{% if head.stats is defined %}
         auto *const ftt_{{ prefix }}_stats = {{ head.stats | cppexpr }};
+{% endif %}
         auto *const ftt_{{ prefix }}_scale = {{ head.scale | cppexpr }};
         auto *const ftt_{{ prefix }}_bias = {{ head.bias | cppexpr }};
         auto *const ftt_{{ prefix }}_cosine = {{ head.cosine | cppexpr }};
@@ -50,6 +67,23 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                   && ({{ head.stats_active | cppexpr }}))) {
                 continue;
             }
+{# `cache_offset` names the per-prefix position chain, derived from this
+   loop's own token coordinate (a multi-token chunk writes each token's K/V
+   to a distinct cache slot). Declared after the guard because the Triton
+   form masks the block-table load to active iterations. The shared
+   `qkv_cache_*` block above serves the slot-mapping bookkeeping only. #}
+{% if not loop.first %}
+            const ftt::dim_t qkv_k_cache_token_position =
+                qkv_cache_position + ({{ head.cache_token | cppexpr }});
+            const ftt::dim_t qkv_k_cache_logical_block =
+                qkv_k_cache_token_position / {{ call.block_size }}LL;
+            const ftt::dim_t qkv_k_cache_block_offset =
+                qkv_k_cache_token_position % {{ call.block_size }}LL;
+            const ftt::dim_t qkv_k_cache_physical_block =
+                static_cast<ftt::dim_t>(
+                    ftt_block_table[qkv_k_cache_logical_block]);
+{% endif %}
+{% if head.stats is defined %}
 {% if head.use_mean %}
             const float {{ prefix }}_mean_sum = ftt::to_float(
                 ftt_{{ prefix }}_stats[{{ head.stats_sum_offset | cppexpr }}]);
@@ -57,6 +91,89 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             const float {{ prefix }}_square_sum = ftt::to_float(
                 ftt_{{ prefix }}_stats[
                     {{ head.stats_square_sum_offset | cppexpr }}]);
+{% else %}
+{# The distributed variant reduces the row statistic inline instead of
+   reading it from a workspace slot: either from every owner's fp32 partial
+   (`partial_reduce`) or, as a last resort, straight from the input.
+
+   Every thread walks the whole row redundantly. The fp32 accumulation is
+   identical on every thread, so the row statistic needs no cross-thread
+   reduction and no barrier inside the kernel. #}
+{% if head.partial_reduce is defined %}
+            auto *const ftt_{{ prefix }}_partial_reduce_storage =
+                {{ head.partial_reduce.storage | cppexpr }};
+{% endif %}
+{% if platform == "cpu" and not head.use_mean %}
+            auto {{ prefix }}_reduce_value_at =
+                [&](ftt::dim_t {{ prefix }}_reduce_offsets) -> float {
+                if (!(({{ head.reduce_active | cppexpr }})
+                      && ({{ head.compute_active | cppexpr }}))) {
+                    return 0.0f;
+                }
+{% if head.partial_reduce is defined %}
+                float {{ prefix }}_reduce_value = 0.0f;
+                for (ftt::dim_t {{ head.partial_reduce.member }} = 0;
+                     {{ head.partial_reduce.member }}
+                         < {{ head.partial_reduce.member_count }}LL;
+                     ++{{ head.partial_reduce.member }}) {
+                    {{ prefix }}_reduce_value += ftt::to_float(
+                        ftt_{{ prefix }}_partial_reduce_storage[
+                            ({{ head.partial_reduce.owner | cppexpr }})
+                                * {{ head.partial_reduce.owner_stride }}LL
+                            + ({{ head.partial_reduce.offset | cppexpr }})]);
+                }
+                {{ prefix }}_reduce_value = ftt::to_float(ftt::store_as(
+                    ftt_{{ prefix }}_input, {{ prefix }}_reduce_value));
+{% else %}
+                const float {{ prefix }}_reduce_value = ftt::to_float(
+                    ftt_{{ prefix }}_input[
+                        {{ head.reduce_input_offset | cppexpr }}]);
+{% endif %}
+                return {{ prefix }}_reduce_value;
+            };
+            float {{ prefix }}_square_sum = ftt::cpu_cascade_sum_squares(
+                {{ head.normalization_size }}LL, {{ prefix }}_reduce_value_at);
+{% else %}
+{% if head.use_mean %}
+            float {{ prefix }}_mean_sum = 0.0f;
+{% endif %}
+            float {{ prefix }}_square_sum = 0.0f;
+            for (ftt::dim_t {{ prefix }}_reduce_offsets = 0;
+                 {{ prefix }}_reduce_offsets < {{ head.reduction_capacity }}LL;
+                 ++{{ prefix }}_reduce_offsets) {
+                if (!(({{ head.reduce_active | cppexpr }})
+                      && ({{ head.compute_active | cppexpr }}))) {
+                    continue;
+                }
+{% if head.partial_reduce is defined %}
+                float {{ prefix }}_reduce_value = 0.0f;
+                for (ftt::dim_t {{ head.partial_reduce.member }} = 0;
+                     {{ head.partial_reduce.member }}
+                         < {{ head.partial_reduce.member_count }}LL;
+                     ++{{ head.partial_reduce.member }}) {
+                    {{ prefix }}_reduce_value += ftt::to_float(
+                        ftt_{{ prefix }}_partial_reduce_storage[
+                            ({{ head.partial_reduce.owner | cppexpr }})
+                                * {{ head.partial_reduce.owner_stride }}LL
+                            + ({{ head.partial_reduce.offset | cppexpr }})]);
+                }
+{# The Triton form rounds the member sum through the materialized dtype
+   (the input pointer carries that dtype here) before the reduction. #}
+                {{ prefix }}_reduce_value = ftt::to_float(ftt::store_as(
+                    ftt_{{ prefix }}_input, {{ prefix }}_reduce_value));
+{% else %}
+                const float {{ prefix }}_reduce_value = ftt::to_float(
+                    ftt_{{ prefix }}_input[
+                        {{ head.reduce_input_offset | cppexpr }}]);
+{% endif %}
+{% if head.use_mean %}
+                {{ prefix }}_mean_sum += {{ prefix }}_reduce_value;
+{% endif %}
+                {{ prefix }}_square_sum += {{ prefix }}_reduce_value
+                    * {{ prefix }}_reduce_value;
+            }
+{% endif %}
+{% endif %}
 {% if head.use_mean %}
             const float {{ prefix }}_mean =
                 {{ prefix }}_mean_sum / {{ head.normalization_size }}.0f;
@@ -75,10 +192,46 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                       && ({{ head.compute_active | cppexpr }}))) {
                     continue;
                 }
+{% if head.partial_input is defined %}
+{# The distributed variant: the element value and its rotation partner are
+   each a member-sum over owner-strided fp32 partials, rounded through the
+   materialized dtype (carried by the input pointer) before use. #}
+                auto *const ftt_{{ prefix }}_partial_storage =
+                    {{ head.partial_input.storage | cppexpr }};
+                auto *const ftt_{{ prefix }}_partner_partial_storage =
+                    {{ head.partial_partner.storage | cppexpr }};
+                float {{ prefix }}_value = 0.0f;
+                for (ftt::dim_t {{ head.partial_input.member }} = 0;
+                     {{ head.partial_input.member }}
+                         < {{ head.partial_input.member_count }}LL;
+                     ++{{ head.partial_input.member }}) {
+                    {{ prefix }}_value += ftt::to_float(
+                        ftt_{{ prefix }}_partial_storage[
+                            ({{ head.partial_input.owner | cppexpr }})
+                                * {{ head.partial_input.owner_stride }}LL
+                            + ({{ head.partial_input.offset | cppexpr }})]);
+                }
+                {{ prefix }}_value = ftt::to_float(ftt::store_as(
+                    ftt_{{ prefix }}_input, {{ prefix }}_value));
+                float {{ prefix }}_partner = 0.0f;
+                for (ftt::dim_t {{ head.partial_partner.member }} = 0;
+                     {{ head.partial_partner.member }}
+                         < {{ head.partial_partner.member_count }}LL;
+                     ++{{ head.partial_partner.member }}) {
+                    {{ prefix }}_partner += ftt::to_float(
+                        ftt_{{ prefix }}_partner_partial_storage[
+                            ({{ head.partial_partner.owner | cppexpr }})
+                                * {{ head.partial_partner.owner_stride }}LL
+                            + ({{ head.partial_partner.offset | cppexpr }})]);
+                }
+                {{ prefix }}_partner = ftt::to_float(ftt::store_as(
+                    ftt_{{ prefix }}_input, {{ prefix }}_partner));
+{% else %}
                 const float {{ prefix }}_value = ftt::to_float(
                     ftt_{{ prefix }}_input[{{ head.input_offset | cppexpr }}]);
                 const float {{ prefix }}_partner = ftt::to_float(
                     ftt_{{ prefix }}_input[{{ head.partner_offset | cppexpr }}]);
+{% endif %}
                 const float {{ prefix }}_scale_value = ftt::to_float(
                     ftt_{{ prefix }}_scale[{{ head.scale_offset | cppexpr }}]);
                 const float {{ prefix }}_bias_value = ftt::to_float(
@@ -132,11 +285,22 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                               {{ head.sine_offset | cppexpr }}])
                         : 0.0f;
 {# RoPE multiplies in fp32 after the normalization store boundary. #}
+#if defined(FTT_ARCH_CPU)
+                const volatile float {{ prefix }}_cosine_product =
+                    {{ prefix }}_normalized * {{ prefix }}_cosine_value;
+                const volatile float {{ prefix }}_sine_product =
+                    {{ prefix }}_rotated * {{ prefix }}_sine_value;
+                const float {{ prefix }}_result =
+                    {{ prefix }}_rotary
+                        ? ({{ prefix }}_cosine_product + {{ prefix }}_sine_product)
+                        : {{ prefix }}_normalized;
+#else
                 const float {{ prefix }}_result =
                     {{ prefix }}_rotary
                         ? ({{ prefix }}_normalized * {{ prefix }}_cosine_value
                            + {{ prefix }}_rotated * {{ prefix }}_sine_value)
                         : {{ prefix }}_normalized;
+#endif
 {% if loop.first %}
                 if (({{ head.output_active | cppexpr }})
                     && ({{ head.writer_active | cppexpr }})) {
@@ -156,17 +320,51 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% endfor %}
     {
         auto *const ftt_v_input = {{ call.v.input | cppexpr }};
+{% if call.v.partial_input is defined %}
+        auto *const ftt_v_partial_storage =
+            {{ call.v.partial_input.storage | cppexpr }};
+{% endif %}
+{# Same per-prefix position chain as the K branch, scoped to the strided loop
+   where the V token coordinate lives. #}
 {{ entry.strided_loop("qkv_v_offsets", call.v.capacity) }} {
             if (!(({{ call.v.active | cppexpr }})
                   && ({{ call.v.compute_active | cppexpr }}))) {
                 continue;
             }
+{# Same per-prefix position chain as the K branch, scoped to the strided
+   loop where the V token coordinate lives, after the active guard. #}
+            const ftt::dim_t qkv_v_cache_token_position =
+                qkv_cache_position + ({{ call.v.cache_token | cppexpr }});
+            const ftt::dim_t qkv_v_cache_logical_block =
+                qkv_v_cache_token_position / {{ call.block_size }}LL;
+            const ftt::dim_t qkv_v_cache_block_offset =
+                qkv_v_cache_token_position % {{ call.block_size }}LL;
+            const ftt::dim_t qkv_v_cache_physical_block =
+                static_cast<ftt::dim_t>(
+                    ftt_block_table[qkv_v_cache_logical_block]);
+{% if call.v.partial_input is defined %}
+{# The distributed variant: V is a member-sum over owner-strided fp32
+   partials, rounded through the materialized dtype (the input pointer
+   carries it) before the cache store. #}
+            float qkv_v_value = 0.0f;
+            for (ftt::dim_t {{ call.v.partial_input.member }} = 0;
+                 {{ call.v.partial_input.member }}
+                     < {{ call.v.partial_input.member_count }}LL;
+                 ++{{ call.v.partial_input.member }}) {
+                qkv_v_value += ftt::to_float(ftt_v_partial_storage[
+                    ({{ call.v.partial_input.owner | cppexpr }})
+                        * {{ call.v.partial_input.owner_stride }}LL
+                    + ({{ call.v.partial_input.offset | cppexpr }})]);
+            }
+            qkv_v_value = ftt::to_float(
+                ftt::store_as(ftt_v_input, qkv_v_value));
+{% else %}
+            const float qkv_v_value =
+                ftt::to_float(ftt_v_input[{{ call.v.input_offset | cppexpr }}]);
+{% endif %}
             if ({{ call.v.writer_active | cppexpr }}) {
                 ftt_kv_cache[{{ call.v.cache_offset | cppexpr }}] =
-                    ftt::store_as(
-                        ftt_kv_cache,
-                        ftt::to_float(
-                            ftt_v_input[{{ call.v.input_offset | cppexpr }}]));
+                    ftt::store_as(ftt_kv_cache, qkv_v_value);
             }
         }
     }
@@ -175,12 +373,34 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
    paged_attention_partial. #}
     if (shard_index == 0 && ftt_thread == 0) {
         auto *const ftt_slot_mapping = {{ call.slot_mapping | cppexpr }};
+        auto *const ftt_query_start_loc = {{ call.query_start_loc | cppexpr }};
+{%- if platform == "cpu" and not (qkv_rope_worker | default(false)) %}
+        {# On the device every CTA reads the sequence length at kernel entry
+           and the single writer needs a full kernel of work to get here, which
+           fair CTA scheduling guarantees is later.  Host OpenMP has no such
+           fairness, so park the metadata stores and publish them at the next
+           grid barrier's completion point instead. #}
+        ftt::arch::cpu_deferred_store_index(
+            ftt_slot_mapping, 0, qkv_cache_position);
+        ftt::arch::cpu_deferred_store_index(ftt_query_start_loc, 0, 0);
+        ftt::arch::cpu_deferred_store_index(
+            ftt_query_start_loc, 1, {{ call.num_tokens }});
+        if ({{ call.advance_sequence | cppexpr }}) {
+            ftt::arch::cpu_deferred_store_index(
+                ftt_sequence_lengths, 0,
+                qkv_cache_position + {{ call.num_tokens }});
+        }
+{%- else %}
         ftt_slot_mapping[0] =
             ftt::store_index(ftt_slot_mapping, qkv_cache_position);
+        ftt_query_start_loc[0] = 0;
+        ftt_query_start_loc[1] = {{ call.num_tokens }};
         if ({{ call.advance_sequence | cppexpr }}) {
             ftt_sequence_lengths[0] =
-                ftt::store_index(ftt_sequence_lengths, qkv_cache_position + 1);
+                ftt::store_index(ftt_sequence_lengths,
+                                 qkv_cache_position + {{ call.num_tokens }});
         }
+{%- endif %}
     }
 }
 

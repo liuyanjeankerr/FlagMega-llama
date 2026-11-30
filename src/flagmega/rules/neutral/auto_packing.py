@@ -9,7 +9,10 @@ from flagmega.rules.neutral.fold_bitcast_bitcast import (
 from flagmega.rules.neutral.fold_get_item_tuple import (
     fold_get_item_tuple_rule,
 )
-from flagmega.rules.neutral.fold_pack_bitcast import fold_pack_bitcast_rule
+from flagmega.rules.neutral.fold_pack_bitcast import (
+    fold_pack_bitcast_rule,
+    pack_to_bitcast_rule,
+)
 from flagmega.rules.neutral.fold_pack_reshape import fold_pack_reshape_rule
 from flagmega.rules.neutral.fold_pack_transpose import fold_pack_transpose_rule
 from flagmega.rules.neutral.unpack_to_bitcast import unpack_to_bitcast_rule
@@ -38,6 +41,7 @@ def post_boundary_auto_packing_neutral_rules() -> tuple[RewriteRule, ...]:
 
     return (
         unpack_to_bitcast_rule(),
+        pack_to_bitcast_rule(),
         fold_pointwise_padded_slice_rule(),
         *auto_packing_neutral_rules(),
     )

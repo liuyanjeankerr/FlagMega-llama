@@ -6,11 +6,13 @@ from flagmega.errors import IRSchemaError
 from flagmega.ir.types import DType
 from flagmega.ir.model import tensor_type
 
-BLOCK_BYTES = {"IQ4_XS": 136, "Q4_K": 144, "Q6_K": 210, "Q8_0": 34}
+# Encoding -> (bytes, logical elements) of one GGML quantization block.
+BLOCK_BYTES = {"IQ4_XS": 136, "Q4_K": 144, "Q4_0": 18, "Q4_1": 20, "Q6_K": 210, "Q8_0": 34}
+BLOCK_ELEMENTS = {"IQ4_XS": 256, "Q4_K": 256, "Q4_0": 32, "Q4_1": 32, "Q6_K": 256, "Q8_0": 32}
 
 
 def block_elements(encoding):
-    return 32 if encoding == "Q8_0" else 256
+    return BLOCK_ELEMENTS[encoding]
 
 
 def matrix_width(weight, encoding):
@@ -70,6 +72,29 @@ def decode_native_rows(weight, encoding, *, logical_k=None):
     d = blocks[..., :2].contiguous().view(torch.float16).float()
     if encoding == "Q8_0":
         return (d * blocks[..., 2:].view(torch.int8).float()).reshape(weight.shape[0], k)
+    if encoding == "Q4_0":
+        packed = blocks[..., 2:].long()
+        # GGML packs features 0..15 in the low nibbles and 16..31 in the high.
+        codes = torch.cat((packed & 15, packed >> 4), dim=-1)
+        return (d * (codes.float() - 8)).reshape(weight.shape[0], k)
+    if encoding == "Q4_1":
+        minimum = blocks[..., 2:4].contiguous().view(torch.float16).float()
+        packed = blocks[..., 4:].long()
+        codes = torch.cat((packed & 15, packed >> 4), dim=-1)
+        return (d * codes.float() + minimum).reshape(weight.shape[0], k)
+    if encoding == "Q6_K":
+        # ql holds the first 64 low nibbles, then 64 high nibbles, per 128
+        # features; qh supplies the upper two bits of each code. d is the
+        # trailing half, after the sixteen signed scales.
+        delta = blocks[..., 208:210].contiguous().view(torch.float16).float()
+        feature = torch.arange(256, device=weight.device)
+        half, rest = feature // 128, feature % 128
+        sub, lane = rest // 32, rest % 32
+        low = (blocks[..., half * 64 + (sub % 2) * 32 + lane] >> (4 * (sub // 2))) & 15
+        high = (blocks[..., 128 + half * 32 + lane] >> (2 * sub)) & 3
+        code = (low.long() | (high.long() << 4)) - 32
+        scales = blocks[..., 192:208].contiguous().view(torch.int8).float()[..., feature // 16]
+        return ((delta * scales) * code.float()).reshape(weight.shape[0], k)
     group = torch.arange(8, device=weight.device)
     if encoding == "IQ4_XS":
         low = (blocks[..., 4:8].long()[..., group // 2] >> (4 * (group % 2))) & 15

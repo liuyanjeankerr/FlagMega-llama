@@ -1,0 +1,5 @@
+// flagmega-kernel: qkv_rope_with_cache/decode platform=cpu_worker
+{% set qkv_rope_worker = true %}
+{% if render_calls is defined %}
+{% include "kernels/qkv_rope_with_cache/_function.cpp.jinja" %}
+{% endif %}

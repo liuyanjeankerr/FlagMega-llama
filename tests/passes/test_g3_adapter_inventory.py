@@ -8,7 +8,8 @@ from flagmega.compiler import Compiler
 from flagmega.errors import IRVerificationError
 from flagmega.ir.ops.core import construction_scope
 from flagmega.options import CompileOptions
-from flagmega.passes.g3_adapter_inventory import check_g3_adapters, g3_adapter_inventory
+from flagmega.passes import g3_adapter_inventory
+from flagmega.passes.g3_adapter_inventory import check_g3_adapters
 from flagmega.stages import get_stage
 from flagmega.targets import NvidiaSm90Target
 
@@ -40,7 +41,7 @@ def adapter_graph(family, *, constant=False):
 @pytest.mark.parametrize("family", ("Pack", "Slice", "Cast", "Concat", "Unpack"))
 def test_optional_gates_reject_runtime_boundaries_and_report_uses(family):
     source = adapter_graph(family)
-    inventory = g3_adapter_inventory(source, checkpoint="02_AutoPackingPass/After")
+    inventory = g3_adapter_inventory.g3_adapter_inventory(source, checkpoint="02_AutoPackingPass/After")
     assert inventory["runtime_counts"][family] == 1
     stage = get_stage("remove-unused-functions")
     assert stage.run(source, NvidiaSm90Target()).node_map["adapter"].op == source.node_map["adapter"].op
@@ -77,9 +78,49 @@ def test_loop_body_and_repeated_callee_are_not_hidden_by_entry_calls(tmp_path):
         output = fm.F.tensors.get_item(loop, 0)
     builder.function("main", (x, ), (output, ))
     source = builder.build(entry="main")
-    inventory = g3_adapter_inventory(source, checkpoint="02_AutoPackingPass/After")
+    inventory = g3_adapter_inventory.g3_adapter_inventory(source, checkpoint="02_AutoPackingPass/After")
     assert inventory["reachable_functions"] == ["body", "main"]
     assert inventory["scalar_casts"] == 2
     restored = fm.load_module(fm.emit_module(source, tmp_path / "loop.py"))
     with pytest.raises(IRVerificationError, match="G3"):
         check_g3_adapters(restored, checkpoint="03_AutoDistributedPass/After")
+
+
+def _view_graph(*, strided=False):
+    builder = fm.IRBuilder(dialect="high_level", stage="stats_combined")
+    source = builder.var("source", fm.tensor_type("float32", (4, 4)))
+    with construction_scope(builder):
+        view = fm.F.tensors.slice(
+            source, starts=(0,), ends=(4,) if strided else (2,), axes=(0,),
+            steps=(2,) if strided else None, name="view")
+        result = fm.F.nn.softmax(view, axis=-1, name="result")
+    builder.function("main", (source,), (result,))
+    return builder.build(entry="main")
+
+
+def test_contiguous_slice_that_stays_local_is_a_zero_copy_view():
+    source = _view_graph()
+    inventory = check_g3_adapters(source, checkpoint="02_AutoPackingPass/After")
+    assert inventory["runtime_counts"]["Slice"] == 0
+    assert inventory["zero_copy_views"] == 1
+    assert inventory["adapters"][0]["zero_copy_view"] is True
+
+
+def test_strided_slice_is_still_a_runtime_adapter():
+    source = _view_graph(strided=True)
+    inventory = g3_adapter_inventory.g3_adapter_inventory(source, checkpoint="02_AutoPackingPass/After")
+    assert inventory["runtime_counts"]["Slice"] == 1
+    assert inventory["zero_copy_views"] == 0
+
+
+def test_slice_is_not_a_view_while_its_source_is_rewritten():
+    # No semantic op rewrites a tensor operand in place yet, so the kernel
+    # that overwrites the source is modelled by its stored effect alone.
+    source = _view_graph()
+    view = source.node_map["view"]
+    assert g3_adapter_inventory._is_zero_copy_view(source, view)
+    consumer = next(node for node in source.nodes if node.op == "nn.softmax")
+    rewritten = replace(source, nodes=tuple(
+        replace(node, effect=fm.Effect("read_write", "source")) if node.id == consumer.id else node
+        for node in source.nodes))
+    assert not g3_adapter_inventory._is_zero_copy_view(rewritten, view)

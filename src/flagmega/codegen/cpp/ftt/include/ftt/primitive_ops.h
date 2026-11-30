@@ -4,6 +4,20 @@
 #pragma once
 #include "vector_ops.h"
 #include "compiler_defs.h"
+#include <type_traits>
+
+#if defined(FTT_ARCH_CPU) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
+#if defined(FTT_ARCH_CPU) && defined(__ARM_FEATURE_SVE) \
+    && (defined(__ARM_FEATURE_SVEBF16) || defined(__ARM_FEATURE_SVE_BF16)) \
+    && !defined(FTT_CPU_NO_SVE_DOT)
+// The two spellings: clang <= 16 writes `__ARM_FEATURE_SVE_BF16`, the ACLE
+// form later compilers and GCC use is `__ARM_FEATURE_SVEBF16`.
+#include <arm_sve.h>
+#define FTT_CPU_SVE_DOT 1
+#endif
 
 // Arch-neutral scalar math and dtype conversion.
 //
@@ -124,7 +138,472 @@ FTT_DEVICE_INLINE float log(float value) {
 #endif
 }
 
+FTT_DEVICE_INLINE float fast_rotary_inverse_frequency(float theta, float exponent) {
+    // The CPU evaluator's scalar-base power is not the exp/log expansion.
+#if defined(FTT_ARCH_CPU)
+    return __builtin_powf(theta, -exponent);
+#else
+    return exp(-exponent * log(theta));
+#endif
+}
+
+FTT_DEVICE_INLINE float cpu_bf16_flush_denormal(float value) {
+    unsigned int bits;
+    __builtin_memcpy(&bits, &value, sizeof(bits));
+    if ((bits & 0x7f800000u) == 0u) {
+        bits &= 0x80000000u;
+        __builtin_memcpy(&value, &bits, sizeof(value));
+    }
+    return value;
+}
+
+FTT_DEVICE_INLINE float cpu_bf16_from_bits(unsigned int bits) {
+    float value;
+    __builtin_memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+FTT_DEVICE_INLINE float cpu_bf16_round_to_odd(double sum, double error) {
+    constexpr double max_float = 0x1.fffffep+127;
+    constexpr double overflow = 0x1p+128;
+    constexpr double min_normal = 0x1p-126;
+    if (sum >= overflow || sum <= -overflow) {
+        if (sum == overflow && error < 0.0) {
+            return cpu_bf16_from_bits(0x7f7fffffu);
+        }
+        if (sum == -overflow && error > 0.0) {
+            return cpu_bf16_from_bits(0xff7fffffu);
+        }
+        return cpu_bf16_from_bits(sum < 0.0 ? 0xff800000u : 0x7f800000u);
+    }
+    if (sum > max_float) {
+        return cpu_bf16_from_bits(0x7f7fffffu);
+    }
+    if (sum < -max_float) {
+        return cpu_bf16_from_bits(0xff7fffffu);
+    }
+    if ((sum > -min_normal && sum < min_normal)
+        || (sum == min_normal && error < 0.0)
+        || (sum == -min_normal && error > 0.0)) {
+        const bool negative = sum != 0.0 ? sum < 0.0 : error < 0.0;
+        return cpu_bf16_from_bits(negative ? 0x80000000u : 0u);
+    }
+    float nearest = static_cast<float>(sum);
+    const double delta = (sum - static_cast<double>(nearest)) + error;
+    if (delta != 0.0) {
+        unsigned int bits;
+        __builtin_memcpy(&bits, &nearest, sizeof(bits));
+        if ((bits & 1u) == 0u) {
+            const bool increment = (delta > 0.0) != ((bits >> 31) != 0u);
+            bits += increment ? 1u : -1u;
+            __builtin_memcpy(&nearest, &bits, sizeof(nearest));
+        }
+    }
+    return nearest;
+}
+
+FTT_DEVICE_INLINE float cpu_bf16_add_rno(float left, float right) {
+    left = cpu_bf16_flush_denormal(left);
+    right = cpu_bf16_flush_denormal(right);
+    unsigned int left_bits;
+    unsigned int right_bits;
+    __builtin_memcpy(&left_bits, &left, sizeof(left_bits));
+    __builtin_memcpy(&right_bits, &right, sizeof(right_bits));
+    const bool left_nan = (left_bits & 0x7f800000u) == 0x7f800000u
+        && (left_bits & 0x007fffffu) != 0u;
+    const bool right_nan = (right_bits & 0x7f800000u) == 0x7f800000u
+        && (right_bits & 0x007fffffu) != 0u;
+    if (left_nan || right_nan) {
+        return cpu_bf16_from_bits(0x7fc00000u);
+    }
+    const bool left_inf = (left_bits & 0x7fffffffu) == 0x7f800000u;
+    const bool right_inf = (right_bits & 0x7fffffffu) == 0x7f800000u;
+    if (left_inf || right_inf) {
+        if (left_inf && right_inf && ((left_bits ^ right_bits) & 0x80000000u)) {
+            return cpu_bf16_from_bits(0x7fc00000u);
+        }
+        return left_inf ? left : right;
+    }
+    const bool left_zero = (left_bits & 0x7fffffffu) == 0u;
+    const bool right_zero = (right_bits & 0x7fffffffu) == 0u;
+    if (left_zero && right_zero) {
+        return cpu_bf16_from_bits((left_bits & right_bits) & 0x80000000u);
+    }
+    const double left_double = static_cast<double>(left);
+    const double right_double = static_cast<double>(right);
+    const double sum = left_double + right_double;
+    const double right_virtual = sum - left_double;
+    const double error = (left_double - (sum - right_virtual))
+        + (right_double - right_virtual);
+    if (sum == 0.0 && error == 0.0) {
+        return 0.0f;
+    }
+    return cpu_bf16_round_to_odd(sum, error);
+}
+
+FTT_DEVICE_INLINE float cpu_bf16_mul_rno(float left, float right) {
+    left = cpu_bf16_flush_denormal(left);
+    right = cpu_bf16_flush_denormal(right);
+    unsigned int left_bits;
+    unsigned int right_bits;
+    __builtin_memcpy(&left_bits, &left, sizeof(left_bits));
+    __builtin_memcpy(&right_bits, &right, sizeof(right_bits));
+    const bool left_nan = (left_bits & 0x7f800000u) == 0x7f800000u
+        && (left_bits & 0x007fffffu) != 0u;
+    const bool right_nan = (right_bits & 0x7f800000u) == 0x7f800000u
+        && (right_bits & 0x007fffffu) != 0u;
+    if (left_nan || right_nan) {
+        return cpu_bf16_from_bits(0x7fc00000u);
+    }
+    const unsigned int sign = (left_bits ^ right_bits) & 0x80000000u;
+    const bool left_inf = (left_bits & 0x7fffffffu) == 0x7f800000u;
+    const bool right_inf = (right_bits & 0x7fffffffu) == 0x7f800000u;
+    const bool left_zero = (left_bits & 0x7fffffffu) == 0u;
+    const bool right_zero = (right_bits & 0x7fffffffu) == 0u;
+    if ((left_inf && right_zero) || (right_inf && left_zero)) {
+        return cpu_bf16_from_bits(0x7fc00000u);
+    }
+    if (left_inf || right_inf) {
+        return cpu_bf16_from_bits(sign | 0x7f800000u);
+    }
+    if (left_zero || right_zero) {
+        return cpu_bf16_from_bits(sign);
+    }
+    return cpu_bf16_round_to_odd(left * static_cast<double>(right), 0.0);
+}
+
+FTT_DEVICE_INLINE float cpu_bf16_dot_pair_rno(float accumulator,
+                                               float product0, float product1) {
+    // With FPCR.EBF=0, BFDOT rounds the pair sum before the accumulator add.
+    const float pair = cpu_bf16_add_rno(product0, product1);
+    return cpu_bf16_add_rno(accumulator, pair);
+}
+
 FTT_DEVICE_INLINE float sqrt(float value) { return __builtin_sqrtf(value); }
+
+// Match ARM PyTorch's FP32 cascade sum, including its vector and scalar tails.
+// clang 14 ranks the deduced template above the `const T *` overload for a
+// non-const pointer argument, so pointers are excluded here.
+template <class TValueAt,
+          class = std::enable_if_t<!std::is_pointer_v<TValueAt>>>
+FTT_DEVICE_INLINE float cpu_cascade_sum_squares(long long size,
+                                                TValueAt value_at) {
+    if (size < 4) {
+        float sum = 0.0f;
+        for (long long index = 0; index < size; ++index) {
+            const float value = value_at(index);
+            const volatile float product = value * value;
+            sum += product;
+        }
+        return sum;
+    }
+
+    constexpr int rows = 8;
+    constexpr int lanes = 4;
+    constexpr int levels = 4;
+    float partials[levels][rows][lanes] = {};
+    const long long vector_count = size / lanes;
+    const long long group_count = vector_count / rows;
+    int ceil_log2 = 0;
+    while ((1LL << ceil_log2) < group_count) {
+        ++ceil_log2;
+    }
+    const int level_power = ceil_log2 / levels > 4 ? ceil_log2 / levels : 4;
+    const long long level_step = 1LL << level_power;
+    const long long level_mask = level_step - 1;
+    long long group = 0;
+    for (; group + level_step <= group_count;) {
+        for (long long step = 0; step < level_step; ++step, ++group) {
+            for (int row = 0; row < rows; ++row) {
+                for (int lane = 0; lane < lanes; ++lane) {
+                    const float value = value_at((group * rows + row) * lanes + lane);
+                    const volatile float product = value * value;
+                    partials[0][row][lane] += product;
+                }
+            }
+        }
+        for (int level = 1; level < levels; ++level) {
+            for (int row = 0; row < rows; ++row) {
+                for (int lane = 0; lane < lanes; ++lane) {
+                    partials[level][row][lane] += partials[level - 1][row][lane];
+                    partials[level - 1][row][lane] = 0.0f;
+                }
+            }
+            const long long mask = level_mask << (level * level_power);
+            if ((group & mask) != 0) {
+                break;
+            }
+        }
+    }
+    for (; group < group_count; ++group) {
+        for (int row = 0; row < rows; ++row) {
+            for (int lane = 0; lane < lanes; ++lane) {
+                const float value = value_at((group * rows + row) * lanes + lane);
+                const volatile float product = value * value;
+                partials[0][row][lane] += product;
+            }
+        }
+    }
+    for (int level = 1; level < levels; ++level) {
+        for (int row = 0; row < rows; ++row) {
+            for (int lane = 0; lane < lanes; ++lane) {
+                partials[0][row][lane] += partials[level][row][lane];
+            }
+        }
+    }
+
+    long long vector = group_count * rows;
+    for (; vector + 2 <= vector_count; vector += 2) {
+        for (int row = 0; row < 2; ++row) {
+            for (int lane = 0; lane < lanes; ++lane) {
+                const float value = value_at((vector + row) * lanes + lane);
+                const volatile float product = value * value;
+                partials[0][row][lane] += product;
+            }
+        }
+    }
+    for (int row = 2; row < rows; row += 2) {
+        for (int lane = 0; lane < lanes; ++lane) {
+            partials[0][0][lane] += partials[0][row][lane];
+            partials[0][1][lane] += partials[0][row + 1][lane];
+        }
+    }
+
+    float sum = 0.0f;
+    for (long long index = vector * lanes; index < size; ++index) {
+        const float value = value_at(index);
+        const volatile float product = value * value;
+        sum += product;
+    }
+    for (int row = 0; row < 2; ++row) {
+        for (int lane = 0; lane < lanes; ++lane) {
+            sum += partials[0][row][lane];
+        }
+    }
+    return sum;
+}
+
+#if defined(FTT_ARCH_CPU)
+// The same cascade over one contiguous bf16 row. Under NEON each of the 32
+// accumulators is a lane of eight vectors, so every lane still adds the same
+// values in the same order and the result is bit-identical to the generic
+// form.
+#if defined(__ARM_NEON)
+FTT_DEVICE_INLINE float cpu_cascade_sum_squares(long long size,
+                                                const bfloat16_t *values) {
+    if (size < 4) {
+        float sum = 0.0f;
+        for (long long index = 0; index < size; ++index) {
+            const float value = to_float(values[index]);
+            const volatile float product = value * value;
+            sum += product;
+        }
+        return sum;
+    }
+
+    constexpr int rows = 8;
+    constexpr int lanes = 4;
+    constexpr int levels = 4;
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    float32x4_t partials[levels][rows];
+    for (int level = 0; level < levels; ++level) {
+        for (int row = 0; row < rows; ++row) {
+            partials[level][row] = zero;
+        }
+    }
+    const long long vector_count = size / lanes;
+    const long long group_count = vector_count / rows;
+    int ceil_log2 = 0;
+    while ((1LL << ceil_log2) < group_count) {
+        ++ceil_log2;
+    }
+    const int level_power = ceil_log2 / levels > 4 ? ceil_log2 / levels : 4;
+    const long long level_step = 1LL << level_power;
+    const long long level_mask = level_step - 1;
+    const auto square_at = [&](long long vector) {
+        const uint32x4_t bits = vshll_n_u16(
+            vld1_u16(reinterpret_cast<const unsigned short *>(values + vector * lanes)), 16);
+        const float32x4_t value = vreinterpretq_f32_u32(bits);
+        return vmulq_f32(value, value);
+    };
+    const auto square_row = [&](int row, long long vector) {
+        partials[0][row] = vaddq_f32(partials[0][row], square_at(vector));
+    };
+    long long group = 0;
+    for (; group + level_step <= group_count;) {
+        for (long long step = 0; step < level_step; ++step, ++group) {
+            for (int row = 0; row < rows; ++row) {
+                square_row(row, group * rows + row);
+            }
+        }
+        for (int level = 1; level < levels; ++level) {
+            for (int row = 0; row < rows; ++row) {
+                partials[level][row] = vaddq_f32(partials[level][row], partials[level - 1][row]);
+                partials[level - 1][row] = zero;
+            }
+            const long long mask = level_mask << (level * level_power);
+            if ((group & mask) != 0) {
+                break;
+            }
+        }
+    }
+    for (; group < group_count; ++group) {
+        for (int row = 0; row < rows; ++row) {
+            square_row(row, group * rows + row);
+        }
+    }
+    for (int level = 1; level < levels; ++level) {
+        for (int row = 0; row < rows; ++row) {
+            partials[0][row] = vaddq_f32(partials[0][row], partials[level][row]);
+        }
+    }
+
+    long long vector = group_count * rows;
+    for (; vector + 2 <= vector_count; vector += 2) {
+        square_row(0, vector);
+        square_row(1, vector + 1);
+    }
+    for (int row = 2; row < rows; row += 2) {
+        partials[0][0] = vaddq_f32(partials[0][0], partials[0][row]);
+        partials[0][1] = vaddq_f32(partials[0][1], partials[0][row + 1]);
+    }
+
+    float sum = 0.0f;
+    for (long long index = vector * lanes; index < size; ++index) {
+        const float value = to_float(values[index]);
+        const volatile float product = value * value;
+        sum += product;
+    }
+    float first[2][lanes];
+    vst1q_f32(first[0], partials[0][0]);
+    vst1q_f32(first[1], partials[0][1]);
+    for (int row = 0; row < 2; ++row) {
+        for (int lane = 0; lane < lanes; ++lane) {
+            sum += first[row][lane];
+        }
+    }
+    return sum;
+}
+// Row-parallel, bit-identical form of the cascade above for team execution.
+// The eight cascade rows are independent chains of adds, so each team thread
+// accumulates its rows with exactly the per-lane operations the serial form
+// applies in the same order; cpu_cascade_fold_squares then reproduces the
+// serial fold over the 32 partials. Only one kernel is active per launch, so
+// a single shared scratch is safe.
+inline float cascade_row_scratch[8][4] = {};
+
+FTT_DEVICE_INLINE void cpu_cascade_row_partials(long long size,
+                                                const bfloat16_t *values,
+                                                int row) {
+    if (size < 4) {
+        return;
+    }
+    constexpr int rows = 8;
+    constexpr int lanes = 4;
+    constexpr int levels = 4;
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    float32x4_t partials[levels];
+    for (int level = 0; level < levels; ++level) {
+        partials[level] = zero;
+    }
+    const long long vector_count = size / lanes;
+    const long long group_count = vector_count / rows;
+    int ceil_log2 = 0;
+    while ((1LL << ceil_log2) < group_count) {
+        ++ceil_log2;
+    }
+    const int level_power = ceil_log2 / levels > 4 ? ceil_log2 / levels : 4;
+    const long long level_step = 1LL << level_power;
+    const long long level_mask = level_step - 1;
+    const auto square_at = [&](long long vector) {
+        const uint32x4_t bits = vshll_n_u16(
+            vld1_u16(reinterpret_cast<const unsigned short *>(values + vector * lanes)), 16);
+        const float32x4_t value = vreinterpretq_f32_u32(bits);
+        return vmulq_f32(value, value);
+    };
+    long long group = 0;
+    for (; group + level_step <= group_count;) {
+        for (long long step = 0; step < level_step; ++step, ++group) {
+            partials[0] = vaddq_f32(partials[0], square_at(group * rows + row));
+        }
+        for (int level = 1; level < levels; ++level) {
+            partials[level] = vaddq_f32(partials[level], partials[level - 1]);
+            partials[level - 1] = zero;
+            const long long mask = level_mask << (level * level_power);
+            if ((group & mask) != 0) {
+                break;
+            }
+        }
+    }
+    for (; group < group_count; ++group) {
+        partials[0] = vaddq_f32(partials[0], square_at(group * rows + row));
+    }
+    for (int level = 1; level < levels; ++level) {
+        partials[0] = vaddq_f32(partials[0], partials[level]);
+    }
+
+    long long vector = group_count * rows;
+    if (row < 2) {
+        for (; vector + 2 <= vector_count; vector += 2) {
+            partials[0] = vaddq_f32(
+                partials[0], square_at(row == 0 ? vector : vector + 1));
+        }
+    }
+    vst1q_f32(cascade_row_scratch[row], partials[0]);
+}
+
+// Requires cascade_row_scratch to be filled by cpu_cascade_row_partials for
+// every row of the team; every caller computes the same bit-identical sum.
+FTT_DEVICE_INLINE float cpu_cascade_fold_squares(long long size,
+                                                 const bfloat16_t *values) {
+    if (size < 4) {
+        float sum = 0.0f;
+        for (long long index = 0; index < size; ++index) {
+            const float value = to_float(values[index]);
+            const volatile float product = value * value;
+            sum += product;
+        }
+        return sum;
+    }
+    constexpr int rows = 8;
+    constexpr int lanes = 4;
+    float32x4_t partial_zero = vld1q_f32(cascade_row_scratch[0]);
+    float32x4_t partial_one = vld1q_f32(cascade_row_scratch[1]);
+    for (int row = 2; row < rows; row += 2) {
+        partial_zero = vaddq_f32(partial_zero, vld1q_f32(cascade_row_scratch[row]));
+        partial_one = vaddq_f32(partial_one, vld1q_f32(cascade_row_scratch[row + 1]));
+    }
+
+    const long long vector_count = size / lanes;
+    const long long group_count = vector_count / rows;
+    long long vector = group_count * rows;
+    for (; vector + 2 <= vector_count; vector += 2) {
+    }
+    float sum = 0.0f;
+    for (long long index = vector * lanes; index < size; ++index) {
+        const float value = to_float(values[index]);
+        const volatile float product = value * value;
+        sum += product;
+    }
+    float first[2][lanes];
+    vst1q_f32(first[0], partial_zero);
+    vst1q_f32(first[1], partial_one);
+    for (int row = 0; row < 2; ++row) {
+        for (int lane = 0; lane < lanes; ++lane) {
+            sum += first[row][lane];
+        }
+    }
+    return sum;
+}
+#else
+FTT_DEVICE_INLINE float cpu_cascade_sum_squares(long long size,
+                                                const bfloat16_t *values) {
+    return cpu_cascade_sum_squares(size, [&](long long index) {
+        return to_float(values[index]);
+    });
+}
+#endif
+#endif
 
 // The index/predicate algebra the generated kernels inherit from the shared
 // TIR renderers reaches these through `codegen/cpp/expressions.py`.  They are
@@ -222,6 +701,53 @@ FTT_DEVICE_INLINE float dot2_step(const bf16_run_t<Count> &lhs,
     const int index = pair * 2;
     return accumulator + lhs.at(index) * rhs.at(index)
            + lhs.at(index + 1) * rhs.at(index + 1);
+#endif
+}
+
+// Whole-run dot: `accumulator + sum_i lhs[i] * rhs[i]` over all Count
+// elements, products widened to fp32, accumulation in fp32.
+//
+// On an SVE-BF16 host each hardware vector of the run becomes one BFDOT into
+// a zeroed fp32 vector accumulator, folded horizontally once per call.  The
+// pair products stay exact (they are the same two bf16 widened multiplies);
+// only the addition order moves -- pair sums form first and the lane order is
+// a tree rather than the strictly serial chain -- so the result differs from
+// the pair walk at fp32-ulp level, orders of magnitude below the bf16
+// reference tolerance the end-to-end checks gate on.  Compile with
+// -DFTT_CPU_NO_SVE_DOT (build.py: FLAGMEGA_CPU_SVE_DOT=0) for the
+// bit-identical serial form.
+//
+// The fallback is exactly the ascending `dot2_step` walk the call sites used
+// to spell inline, so every non-SVE build -- including the device compilers
+// -- keeps today's bit-identical codegen.
+template <int Count>
+FTT_DEVICE_INLINE float dot_run(const bf16_run_t<Count> &lhs,
+                                const bf16_run_t<Count> &rhs,
+                                float accumulator) {
+#if defined(FTT_CPU_SVE_DOT)
+    svfloat32_t vector_accumulator = svdup_f32(0.0f);
+    const __bf16 *lhs_elements =
+        reinterpret_cast<const __bf16 *>(lhs.word);
+    const __bf16 *rhs_elements =
+        reinterpret_cast<const __bf16 *>(rhs.word);
+    const int lanes = static_cast<int>(svcnth());
+    for (int base = 0; base < Count; base += lanes) {
+        const svbool_t active =
+            svwhilelt_b16(static_cast<uint64_t>(base),
+                          static_cast<uint64_t>(Count));
+        vector_accumulator = svbfdot_f32(
+            vector_accumulator,
+            svld1_bf16(active, lhs_elements + base),
+            svld1_bf16(active, rhs_elements + base));
+    }
+    return accumulator
+           + svaddv_f32(svptrue_b32(), vector_accumulator);
+#else
+    float value = accumulator;
+    FTT_UNROLL
+    for (int pair = 0; pair < Count / 2; ++pair)
+        value = dot2_step(lhs, rhs, pair, value);
+    return value;
 #endif
 }
 

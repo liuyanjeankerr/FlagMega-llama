@@ -1,0 +1,6 @@
+// flagmega-kernel: paged_attention_partial/decode_t16 platform=cpu_worker
+{% set paged_attention_partial_variant = "decode_t16" %}
+{% set paged_attention_partial_worker = true %}
+{% if render_calls is defined %}
+{% include "kernels/paged_attention_partial/_function.cpp.jinja" %}
+{% endif %}

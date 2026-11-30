@@ -24,9 +24,17 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% else %}
         const ftt::dim_t rotary_frequency_dimension =
             rotary_dimension % ({{ call.head_dim }}LL / 2LL);
-        const float rotary_inverse_frequency = ftt::exp(
-            (-2.0f * static_cast<float>(rotary_frequency_dimension)
-             / {{ call.head_dim }}.0f) * ftt::log({{ call.theta }}f));
+        const float rotary_inverse_frequency =
+{% if call.math_mode == "fast" %}
+            ftt::fast_rotary_inverse_frequency(
+                {{ call.theta }}f,
+                2.0f * static_cast<float>(rotary_frequency_dimension)
+                    / {{ call.head_dim }}.0f);
+{% else %}
+            ftt::exp(
+                (-2.0f * static_cast<float>(rotary_frequency_dimension)
+                 / {{ call.head_dim }}.0f) * ftt::log({{ call.theta }}f));
+{% endif %}
         const float rotary_token_position =
             rotary_position
             + static_cast<float>({{ call.token_coordinate | cppexpr }});

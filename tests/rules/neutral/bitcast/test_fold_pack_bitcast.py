@@ -9,7 +9,30 @@ import torch
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.rules import DataflowRewriter
-from flagmega.rules.neutral.fold_pack_bitcast import fold_pack_bitcast_rule
+from flagmega.rules.neutral.fold_pack_bitcast import (
+    fold_pack_bitcast_rule,
+    pack_to_bitcast_rule,
+)
+
+
+@pytest.mark.parametrize("axis,folds", [(1, True), (-1, True), (0, False)])
+def test_direct_final_axis_pack_is_a_shared_bitcast(axis, folds):
+    class Graph(fm.Module):
+        def forward(self):
+            value = self.input("value", fm.tensor_type("bfloat16", (2, 128)))
+            packed = fm.F.tensors.pack(value, (2 if axis == 0 else 8,), axes=(axis,), name="packed")
+            total = fm.F.math.add(packed, packed, name="total")
+            product = fm.F.math.mul(packed, packed, name="product")
+            self.function("main", (value,), (total, product))
+
+    source = Graph(dialect="ntt", stage="boundary_layout_propagated", entry="main").build()
+    result = DataflowRewriter((pack_to_bitcast_rule(),)).rewrite(source)
+    assert result.node_map["packed"].op == ("tensors.bitcast" if folds else "tensors.pack")
+    assert result.node_map["total"].inputs == ("packed", "packed")
+    assert result.node_map["product"].inputs == ("packed", "packed")
+    evaluator = TorchEvaluator(DictWeightResolver({}))
+    feeds = {"value": torch.randn((2, 128), dtype=torch.bfloat16)}
+    torch.testing.assert_close(evaluator.run(result, feeds), evaluator.run(source, feeds), rtol=0, atol=0)
 
 
 class _PackBitcast(fm.Module):

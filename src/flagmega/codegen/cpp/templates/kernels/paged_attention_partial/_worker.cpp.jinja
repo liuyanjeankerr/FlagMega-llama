@@ -1,0 +1,181 @@
+    const ftt::dim_t attention_context_shard = {{ call.context_shard | cppexpr }};
+    const ftt::dim_t attention_layer_id = {{ call.layer_id | cppexpr }};
+{{ entry.static_loop("attention_state_offsets", call.local_capacity) }}
+        const ftt::dim_t attention_head = {{ call.head | cppexpr }};
+        if (!({{ call.active | cppexpr }})
+            || attention_head >= {{ call.num_query_heads }}LL) {
+            continue;
+        }
+        auto *const ftt_query = {{ call.query | cppexpr }};
+        auto *const ftt_kv_cache = {{ call.kv_cache | cppexpr }};
+        auto *const ftt_slot_mapping = {{ call.slot_mapping | cppexpr }};
+        auto *const ftt_block_table = {{ call.block_table | cppexpr }};
+        auto *const ftt_partial_max = {{ call.partial_max | cppexpr }};
+        auto *const ftt_partial_sum = {{ call.partial_sum | cppexpr }};
+        auto *const ftt_partial_accumulator = {{ call.partial_accumulator | cppexpr }};
+        const ftt::dim_t context_length =
+            static_cast<ftt::dim_t>(ftt_slot_mapping[0])
+            + ({{ call.query_token | cppexpr }}) + 1;
+        const ftt::dim_t token_begin =
+            (context_length * attention_context_shard)
+            / {{ call.context_shards }}LL;
+        const ftt::dim_t token_end =
+            (context_length * (attention_context_shard + 1))
+            / {{ call.context_shards }}LL;
+        const ftt::dim_t kv_head =
+            attention_head
+            / ({{ call.num_query_heads }}LL / {{ call.num_kv_heads }}LL);
+{# Every token reads the whole query, so it is widened to fp32 once per head. #}
+        float query[{{ call.head_dim }}];
+        for (ftt::dim_t dimension = 0; dimension < {{ call.head_dim }}LL; ++dimension) {
+            query[dimension] = ftt::to_float(ftt_query[
+                (dimension / {{ call.query_lanes }}LL) * {{ call.query_dim_stride }}LL
+                + dimension % {{ call.query_lanes }}LL]);
+        }
+{# bf16 is the top half of fp32, so widening is a shift; the lanes of each
+   8-element step feed two accumulators that are summed at the end. #}
+        const auto attention_score = [&](ftt::dim_t token) {
+            const ftt::dim_t logical_block = token / {{ call.block_size }}LL;
+            const ftt::dim_t block_offset = token % {{ call.block_size }}LL;
+            ftt::dim_t physical_block =
+                static_cast<ftt::dim_t>(ftt_block_table[logical_block]);
+            physical_block = ftt::min(
+                ftt::max(physical_block, (ftt::dim_t)0),
+                (ftt::dim_t)({{ call.num_blocks }}LL - 1));
+            const ftt::dim_t key_base =
+                ((((physical_block * {{ call.num_layers }}LL
+                    + attention_layer_id) * 2LL) * {{ call.block_size }}LL
+                  + block_offset) * {{ call.num_kv_heads }}LL + kv_head)
+                * {{ call.head_dim }}LL;
+            const unsigned short *key =
+                reinterpret_cast<const unsigned short *>(ftt_kv_cache + key_base);
+            float score = 0.0f;
+#if defined(__ARM_NEON)
+            float32x4_t even = vdupq_n_f32(0.0f);
+            float32x4_t odd = vdupq_n_f32(0.0f);
+            ftt::dim_t dimension = 0;
+            for (; dimension + 8 <= {{ call.head_dim }}LL; dimension += 8) {
+                const uint16x8_t packed = vld1q_u16(key + dimension);
+                even = vaddq_f32(even, vmulq_f32(
+                    vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(packed), 16)),
+                    vld1q_f32(query + dimension)));
+                odd = vaddq_f32(odd, vmulq_f32(
+                    vreinterpretq_f32_u32(vshll_high_n_u16(packed, 16)),
+                    vld1q_f32(query + dimension + 4)));
+            }
+            score = vaddvq_f32(vaddq_f32(even, odd));
+#else
+            ftt::dim_t dimension = 0;
+#endif
+            for (; dimension < {{ call.head_dim }}LL; ++dimension) {
+                score += ftt::to_float(ftt_kv_cache[key_base + dimension])
+                         * query[dimension];
+            }
+            return score * {{ call.scale }}f;
+        };
+        const auto attention_value_base = [&](ftt::dim_t token) {
+            const ftt::dim_t logical_block = token / {{ call.block_size }}LL;
+            const ftt::dim_t block_offset = token % {{ call.block_size }}LL;
+            ftt::dim_t physical_block =
+                static_cast<ftt::dim_t>(ftt_block_table[logical_block]);
+            physical_block = ftt::min(
+                ftt::max(physical_block, (ftt::dim_t)0),
+                (ftt::dim_t)({{ call.num_blocks }}LL - 1));
+            return (((((physical_block * {{ call.num_layers }}LL
+                    + attention_layer_id) * 2LL) * {{ call.block_size }}LL
+                  + block_offset) * {{ call.num_kv_heads }}LL + kv_head)
+                * {{ call.head_dim }}LL)
+                + {{ call.block_size }}LL * {{ call.num_kv_heads }}LL
+                    * {{ call.head_dim }}LL;
+        };
+        float accumulator[{{ call.head_dim }}] = {};
+        const auto attention_accumulate = [&](ftt::dim_t value_base, float scale,
+                                              float probability) {
+#if defined(__ARM_NEON)
+            const unsigned short *value =
+                reinterpret_cast<const unsigned short *>(ftt_kv_cache + value_base);
+            const float32x4_t scale_vector = vdupq_n_f32(scale);
+            const float32x4_t probability_vector = vdupq_n_f32(probability);
+            ftt::dim_t dimension = 0;
+            for (; dimension + 8 <= {{ call.head_dim }}LL; dimension += 8) {
+                const uint16x8_t packed = vld1q_u16(value + dimension);
+                for (int part = 0; part < 2; ++part) {
+                    const float32x4_t widened = vreinterpretq_f32_u32(
+                        part ? vshll_high_n_u16(packed, 16)
+                             : vshll_n_u16(vget_low_u16(packed), 16));
+                    float *const lane = accumulator + dimension + part * 4;
+                    vst1q_f32(lane, vaddq_f32(vmulq_f32(vld1q_f32(lane), scale_vector),
+                                              vmulq_f32(probability_vector, widened)));
+                }
+            }
+#else
+            ftt::dim_t dimension = 0;
+#endif
+            for (; dimension < {{ call.head_dim }}LL; ++dimension) {
+                accumulator[dimension] = accumulator[dimension] * scale
+                    + probability * ftt::to_float(ftt_kv_cache[value_base + dimension]);
+            }
+        };
+        float running_max = -__builtin_inff();
+        float running_sum = 0.0f;
+{% if call.probability_rounding == "normalized" %}
+{# The scores of the first pass are kept for the second, and a probability is
+   reused when the running maximum no longer changed after it was formed. Only
+   libm calls and a repeated dot are saved; every value is the same one the
+   direct form computes. #}
+        float *const attention_scores = static_cast<float *>(__builtin_alloca(
+            sizeof(float) * static_cast<size_t>(token_end - token_begin + 1)));
+        float *const attention_probabilities = static_cast<float *>(__builtin_alloca(
+            sizeof(float) * static_cast<size_t>(token_end - token_begin + 1)));
+        ftt::dim_t attention_final_maximum_token = token_begin;
+        for (ftt::dim_t token = token_begin; token < token_end; ++token) {
+            const float score = attention_score(token);
+            if (score > running_max) {
+                attention_final_maximum_token = token;
+            }
+            const float updated_max = ftt::max(running_max, score);
+            const float previous_scale =
+                score <= running_max ? 1.0f : ftt::exp(running_max - updated_max);
+            const float probability = ftt::exp(score - updated_max);
+            running_sum = running_sum * previous_scale + probability;
+            running_max = updated_max;
+            attention_scores[token - token_begin] = score;
+            attention_probabilities[token - token_begin] = probability;
+        }
+        const float attention_maximum = running_max;
+        const float attention_sum = running_sum;
+        for (ftt::dim_t token = token_begin; token < token_end; ++token) {
+            const float probability = ftt::to_float(ftt::store_as(
+                ftt_query,
+                (token >= attention_final_maximum_token
+                     ? attention_probabilities[token - token_begin]
+                     : ftt::exp(attention_scores[token - token_begin]
+                                - attention_maximum))
+                    / attention_sum));
+            attention_accumulate(attention_value_base(token), 1.0f, probability);
+        }
+        running_max = 0.0f;
+        running_sum = 1.0f;
+{% else %}
+        for (ftt::dim_t token = token_begin; token < token_end; ++token) {
+            const float score = attention_score(token);
+            const float updated_max = ftt::max(running_max, score);
+            const float previous_scale = ftt::exp(running_max - updated_max);
+            const float probability = ftt::exp(score - updated_max);
+            const float rounded_probability = ftt::to_float(
+                ftt::store_as(ftt_query, probability));
+            running_sum = running_sum * previous_scale + probability;
+            attention_accumulate(attention_value_base(token), previous_scale,
+                                 rounded_probability);
+            running_max = updated_max;
+        }
+{% endif %}
+        ftt_partial_max[0] = ftt::store_as(ftt_partial_max, running_max);
+        ftt_partial_sum[0] = ftt::store_as(ftt_partial_sum, running_sum);
+        for (ftt::dim_t dimension = 0;
+             dimension < {{ call.head_dim }}LL; ++dimension) {
+            ftt_partial_accumulator[
+                dimension * {{ call.accumulator_dim_stride }}LL] =
+                ftt::store_as(ftt_partial_accumulator, accumulator[dimension]);
+        }
+    }

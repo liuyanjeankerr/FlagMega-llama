@@ -1,5 +1,112 @@
 {# Canonical scalar payload arithmetic, shared by the separate tail and
    the tail overlapped on otherwise idle SME warps. #}
+{% set payload_batch = 4 %}
+{% set scalar_batched = platform | default("") == "cpu" and lane > 1
+       and (warps | default(1)) * (warp_size | default(64)) % lane == 0
+       and payload_batch * kg_streams <= 32 %}
+{% if scalar_batched %}
+{# The host lane-group reduce is a two-phase rendezvous, so folding each
+   output separately pays a full gather latency per output. Batch V
+   outputs per round instead: every thread of a group runs the same trip
+   count (padded with inactive slots), each v accumulates and folds in
+   exactly the scalar order, and one `lane_group_reduce_sum_v` exchanges
+   all V sums with the same member order -- bitwise-identical results
+   with 1/V of the rendezvous rounds.
+
+   The walk is group-aligned (`ftt_threads` is a multiple of `lane`), so
+   the 16 payloads a group holds at one step belong to one output: slot
+   validity and `result_active` are uniform across the group, and the
+   padded tail steps converge just like the live ones. #}
+    const ftt::dim_t dense_group_first =
+        (ftt_thread / {{ lane }}LL) * {{ lane }}LL
+        - {{ scalar_thread_base | default(0) }}LL
+{%- if sme_payload %}
+        + {{ sme_full_n * lane }}LL
+{%- endif %}
+;
+    const ftt::dim_t dense_payload_start =
+        dense_group_first + ftt_thread % {{ lane }}LL;
+    const ftt::dim_t dense_payload_steps =
+        ({{ call.local_n_capacity }}LL * {{ lane }}LL - dense_group_first
+         + ftt_threads - 1) / ftt_threads;
+    const ftt::dim_t dense_k_in_lane = dense_payload_start % {{ lane }}LL;
+    for (ftt::dim_t dense_step = 0; dense_step < dense_payload_steps;
+         dense_step += {{ payload_batch }}LL) {
+        ftt::dim_t dense_batch_payload[{{ payload_batch }}];
+        bool dense_batch_live[{{ payload_batch }}] = {};
+        for (int dense_v = 0; dense_v < {{ payload_batch }}; ++dense_v) {
+            dense_batch_payload[dense_v] =
+                dense_payload_start + (dense_step + dense_v) * ftt_threads;
+            const ftt::dim_t dense_local_n_offsets =
+                dense_batch_payload[dense_v] / {{ lane }}LL;
+            const ftt::dim_t dense_global_n = {{ call.global_n | cppexpr }};
+            (void)dense_global_n;
+            dense_batch_live[dense_v] =
+                dense_batch_payload[dense_v]
+                    < {{ call.local_n_capacity }}LL * {{ lane }}LL
+                && ({{ call.result_active | cppexpr }});
+        }
+        float dense_partial[{{ payload_batch }}][{{ kg_streams }}] = {};
+        for (int dense_v = 0; dense_v < {{ payload_batch }}; ++dense_v) {
+            if (!dense_batch_live[dense_v]) {
+                continue;
+            }
+{# `result_active` depends on N only, so it is uniform across a lane group and
+   the group still reaches its shuffle convergently. #}
+            const ftt::dim_t dense_local_n_offsets =
+                dense_batch_payload[dense_v] / {{ lane }}LL;
+            const ftt::dim_t dense_k_in_lane_v =
+                dense_batch_payload[dense_v] % {{ lane }}LL;
+            const ftt::dim_t dense_global_n = {{ call.global_n | cppexpr }};
+            (void)dense_global_n;
+            for (ftt::dim_t dense_group_base = 0;
+                 dense_group_base < {{ groups }}LL;
+                 dense_group_base += {{ kg_streams }}LL) {
+                FTT_UNROLL
+                for (ftt::dim_t dense_stream = 0;
+                     dense_stream < {{ kg_streams }}LL; ++dense_stream) {
+                    const ftt::dim_t dense_local_k_offsets =
+                        (dense_group_base + dense_stream) * {{ lane }}LL
+                        + dense_k_in_lane_v;
+                    const ftt::dim_t dense_global_k = {{ call.global_k | cppexpr }};
+                    (void)dense_global_k;
+{% if not call.k_predicate_redundant %}
+                    if (!({{ call.source_active | cppexpr }})) {
+                        continue;
+                    }
+{% endif %}
+                    dense_partial[dense_v][(int)dense_stream] +=
+                        ftt::to_float(ftt_weight[{{ call.weight_offset | cppexpr }}])
+                        * ftt::to_float(ftt_source[{{ call.source_offset | cppexpr }}]);
+                }
+            }
+        }
+        float dense_batch_sum[{{ payload_batch }}] = {};
+        FTT_UNROLL
+        for (int dense_v = 0; dense_v < {{ payload_batch }}; ++dense_v) {
+            FTT_UNROLL
+            for (int dense_stream = 0; dense_stream < {{ kg_streams }};
+                 ++dense_stream)
+                dense_batch_sum[dense_v] +=
+                    dense_partial[dense_v][dense_stream];
+        }
+        ftt::arch::lane_group_reduce_sum_v<{{ lane }}, {{ payload_batch }}>(
+            dense_batch_sum);
+        if (dense_k_in_lane == 0) {
+            for (int dense_v = 0; dense_v < {{ payload_batch }}; ++dense_v) {
+                if (!dense_batch_live[dense_v]) {
+                    continue;
+                }
+                const ftt::dim_t dense_local_n_offsets =
+                    dense_batch_payload[dense_v] / {{ lane }}LL;
+                const ftt::dim_t dense_global_n = {{ call.global_n | cppexpr }};
+                (void)dense_global_n;
+                ftt_result[{{ call.result_offset | cppexpr }}] =
+                    ftt::store_as(ftt_result, dense_batch_sum[dense_v]);
+            }
+        }
+    }
+{% else %}
     for (ftt::dim_t dense_payload = {% if sme_payload %}{{ sme_full_n * lane }}LL + {% endif %}ftt_thread - {{ scalar_thread_base | default(0) }}LL;
          dense_payload < {{ call.local_n_capacity }}LL * {{ lane }}LL;
          dense_payload += ftt_threads) {
@@ -46,3 +153,4 @@
                 ftt::store_as(ftt_result, dense_accumulator);
         }
     }
+{% endif %}

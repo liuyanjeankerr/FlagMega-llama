@@ -47,6 +47,15 @@ from flagmega.ir.ops.tensors._k_major import k_major_layout_name
 from .core import TritonCandidateContext, TritonCandidateProposal
 
 
+def _projection_norm_match(context, node):
+    if (
+        getattr(context.target, "name", None) == "cpu-aarch64"
+        or not context.is_reusable(node)
+    ):
+        return None
+    return context.projection_norm_matches.get(node.id)
+
+
 class DenseMatmulCandidateProvider:
     op_names = frozenset({
         "math.matmul", "math.packed_dense_matmul", "math.vectorized_matmul",
@@ -185,11 +194,7 @@ class DenseMatmulCandidateProvider:
             )
             for implementation in applicable("none")
         )
-        match = (
-            context.projection_norm_matches.get(node.id)
-            if context.is_reusable(node)
-            else None
-        )
+        match = _projection_norm_match(context, node)
         if match is not None:
             fused_vectors = consumed_vector_contracts(
                 context.module,
@@ -334,11 +339,7 @@ class DenseMatmulCandidateProvider:
             )
             if applicable(implementation)
         )
-        match = (
-            context.projection_norm_matches.get(node.id)
-            if context.is_reusable(node)
-            else None
-        )
+        match = _projection_norm_match(context, node)
         if match is not None:
             fused_vectors = consumed_vector_contracts(
                 context.module,

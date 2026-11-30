@@ -13,6 +13,44 @@ ADAPTERS = {"Pack": ("tensors.pack",), "Slice": ("tensors.slice",),
             "Cast": ("tensors.cast", "ntt.vectorized_cast", 'ftt.vectorized_cast'),
             "Concat": ("tensors.concat",), "Unpack": ("tensors.unpack",)}
 
+_ALIASES = {"tir.buffer_view", "tir.buffer_subspan", "distributed.sharded_view",
+            "builtin.get_item", "builtin.tuple"}
+
+
+def _is_zero_copy_view(module, node) -> bool:
+    """Whether a Slice is a storage view that `lower_tensor_subspans` can keep.
+
+    The same three conditions the TIR planner re-proves: a dense static
+    contiguous interval of the source, no use that escapes the function
+    (outputs need owned storage), and no rewrite of the source storage
+    before the view's last use.
+    """
+    from flagmega.ir.ops.tir.buffer_subspan import slice_subspan_attrs
+
+    if slice_subspan_attrs(node, module) is None:
+        return False
+    views = _ALIASES | set(ADAPTERS["Slice"])
+    roots = {}
+    for value in module.nodes:
+        roots[value.id] = (set().union(*(roots[v] for v in value.inputs))
+                           if value.op in views else {value.id})
+    storage = roots[node.inputs[0]]
+    order = {value.id: index for index, value in enumerate(module.nodes)}
+    aliases, last_use = {node.id}, order[node.id]
+    for value in module.nodes[order[node.id] + 1:]:
+        if aliases.intersection(value.inputs):
+            last_use = order[value.id]
+            if value.op in views:
+                aliases.add(value.id)
+    if any(alias in {value for function in module.functions for value in function.outputs}
+           for alias in aliases):
+        return False
+    for value in module.nodes[order[node.id] + 1:last_use + 1]:
+        if (value.effect.kind.value in {"write", "read_write"}
+                and any(storage.intersection(roots[written]) for written in value.inputs)):
+            return False
+    return True
+
 
 def g3_adapter_inventory(module, *, checkpoint):
     """Inspect reachable functions/lexical regions and immutable recipe proofs.
@@ -43,10 +81,12 @@ def g3_adapter_inventory(module, *, checkpoint):
         family = next((name for name, ops in ADAPTERS.items() if node.op in ops), None)
         if family is not None:
             recipe = recipes.get(node.id)
+            view = family == "Slice" and recipe is None and _is_zero_copy_view(module, node)
             rows.append({"id": node.id, "op": node.op, "family": family,
                          "functions": owners[node.id], "type": node.type.to_data(),
                          "producers": list(node.inputs),
                          "consumers": [user.id for user in module.nodes if node.id in user.inputs],
+                         "zero_copy_view": view,
                          "offline_recipe": None if recipe is None else
                          {"id": recipe.id, "fingerprint": recipe.fingerprint, "outputs": list(recipe.outputs)}})
         bodies = tuple(iter_fusions(node.attrs))
@@ -66,19 +106,24 @@ def g3_adapter_inventory(module, *, checkpoint):
     return {"schema": "flagmega.typed-g3-inventory/v1", "checkpoint": checkpoint,
             "stage": module.stage, "semantic_hash": module.semantic_hash,
             "entry": module.entry, "reachable_functions": sorted(visited),
-            "runtime_counts": {name: sum(row["family"] == name and row["offline_recipe"] is None
+            "runtime_counts": {name: sum(_is_runtime(row) and row["family"] == name
                                          for row in rows) for name in ADAPTERS},
+            "zero_copy_views": sum(row["zero_copy_view"] for row in rows),
             "offline_counts": {name: sum(row["family"] == name and row["offline_recipe"] is not None
                                          for row in rows) for name in ADAPTERS},
-            "scalar_casts": sum(row["op"] == "tensors.cast" and row["offline_recipe"] is None for row in rows),
-            "numeric_vector_casts": sum(row["op"] in {'ntt.vectorized_cast', 'ftt.vectorized_cast'} and row["offline_recipe"] is None
+            "scalar_casts": sum(_is_runtime(row) and row["op"] == "tensors.cast" for row in rows),
+            "numeric_vector_casts": sum(_is_runtime(row) and row["op"] in {"ntt.vectorized_cast", "ftt.vectorized_cast"}
                                         for row in rows),
             "adapters": rows, "supported_fusions": fused}
 
 
+def _is_runtime(row) -> bool:
+    return row["offline_recipe"] is None and not row["zero_copy_view"]
+
+
 def check_g3_adapters(module, *, checkpoint):
     inventory = g3_adapter_inventory(module, checkpoint=checkpoint)
-    runtime = [row for row in inventory["adapters"] if row["offline_recipe"] is None]
+    runtime = [row for row in inventory["adapters"] if _is_runtime(row)]
     if runtime:
         row = runtime[0]
         raise IRVerificationError(

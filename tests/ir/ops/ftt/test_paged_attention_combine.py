@@ -23,6 +23,7 @@ def _infer(
     *,
     hidden_size=32,
     output_dtype="bfloat16",
+    split_count=8,
 ):
     return fm.get_definition("ftt.paged_attention_combine").infer_type(
         (
@@ -36,7 +37,7 @@ def _infer(
             "output_data_type": output_dtype,
             "output_type": output_type,
             "split_hierarchy_axis": 0,
-            "split_count": 8,
+            "split_count": split_count,
         },
     )
 
@@ -122,6 +123,29 @@ def test_distributed_combine_may_turn_released_partial_axis_into_output_split():
     )
 
     assert _infer(*states, output, hidden_size=128) == output
+
+
+def test_distributed_combine_accepts_one_partial_shard():
+    placement = fm.Placement((1, 1), "yx", "bb")
+    policies = (fm.SBP.broadcast(),) * 3
+    stats = fm.tensor_type("float32", (1, 4, 1))
+    acc = fm.tensor_type("float32", (1, 4, 8))
+    states = (
+        fm.DistributedType(
+            stats, policies, placement, fm.SBP.partial((0,), fm.ReduceOp.MAX)
+        ),
+        fm.DistributedType(
+            stats, policies, placement, fm.SBP.partial((0,), fm.ReduceOp.SUM)
+        ),
+        fm.DistributedType(
+            acc, policies, placement, fm.SBP.partial((0,), fm.ReduceOp.SUM)
+        ),
+    )
+    output = fm.DistributedType(
+        fm.tensor_type("bfloat16", (1, 4, 8)), policies, placement
+    )
+
+    assert _infer(*states, output, split_count=1) == output
 
 
 def test_combine_rejects_wrong_partial_operator_or_mismatched_policies():

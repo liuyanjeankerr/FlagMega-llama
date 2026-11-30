@@ -1,0 +1,96 @@
+// flagmega-kernel: qkv_parallel_linear/packed_fused_gemv platform=cpu_worker
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "qkv_parallel_linear" and call.variant == "packed_fused_gemv" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates(worker=true) }}
+{{ entry.worker_identity() }}
+    auto *const ftt_source = {{ call.source | cppexpr }};
+    auto *const ftt_weight = {{ call.weight | cppexpr }};
+{% if call.local_m != 1 %}
+    for (ftt::dim_t qkv_local_m = 0;
+         qkv_local_m < {{ call.local_m }}LL; ++qkv_local_m) {
+{% for output in call.outputs %}
+    {
+        auto *const ftt_result = {{ output.result | cppexpr }};
+        for (ftt::dim_t qkv_local_n_offsets = ftt_thread;
+             qkv_local_n_offsets < {{ output.local_n_capacity }}LL;
+             qkv_local_n_offsets += ftt_threads) {
+            if (!({{ output.active | cppexpr }})) {
+                continue;
+            }
+            const ftt::dim_t qkv_n = qkv_local_n_offsets;
+            float qkv_accumulator = 0.0f;
+            for (ftt::dim_t qkv_k_base = 0;
+                 qkv_k_base < {{ call.local_k_capacity }}LL; qkv_k_base += 2) {
+                float qkv_products[2];
+                int qkv_pair_count = 0;
+                for (ftt::dim_t qkv_local_k_offsets = qkv_k_base;
+                     qkv_local_k_offsets < qkv_k_base + 2
+                         && qkv_local_k_offsets < {{ call.local_k_capacity }}LL;
+                     ++qkv_local_k_offsets) {
+                    if (!({{ call.source_active | cppexpr }})) {
+                        continue;
+                    }
+                    const ftt::dim_t qkv_weight_offsets =
+                        shard_index * {{ call.weight_owner_stride }}LL
+                        + (qkv_local_k_offsets / {{ call.k_lane }}LL)
+                            * {{ call.weight_k_group_stride }}LL
+                        + ({{ output.weight_group_start }}LL + qkv_n / {{ call.n_lane }}LL)
+                            * {{ call.weight_n_group_stride }}LL
+                        + (qkv_n % {{ call.n_lane }}LL) * {{ call.k_lane }}LL
+                        + qkv_local_k_offsets % {{ call.k_lane }}LL;
+                    qkv_products[qkv_pair_count++] = ftt::cpu_bf16_mul_rno(
+                        ftt::to_float(ftt_weight[qkv_weight_offsets]),
+                        ftt::to_float(ftt_source[{{ call.source_offset | cppexpr }}]));
+                }
+                if (qkv_pair_count == 2) {
+                    qkv_accumulator = ftt::cpu_bf16_dot_pair_rno(
+                        qkv_accumulator, qkv_products[0], qkv_products[1]);
+                } else if (qkv_pair_count == 1) {
+                    qkv_accumulator = ftt::cpu_bf16_add_rno(
+                        qkv_accumulator, qkv_products[0]);
+                }
+            }
+            ftt_result[{{ output.result_offset | cppexpr }}] =
+                ftt::store_as(ftt_result, qkv_accumulator);
+        }
+    }
+{% endfor %}
+    }
+{% else %}
+{% for output in call.outputs %}
+    {
+        auto *const ftt_result = {{ output.result | cppexpr }};
+{% set qkv_offset = "shard_index * " ~ call.weight_owner_stride
+                     ~ " + (qkv_local_k_offsets // " ~ call.k_lane ~ ") * " ~ call.weight_k_group_stride
+                     ~ " + (" ~ output.weight_group_start ~ " + qkv_n // " ~ call.n_lane ~ ") * " ~ call.weight_n_group_stride
+                     ~ " + (qkv_n % " ~ call.n_lane ~ ") * " ~ call.k_lane
+                     ~ " + qkv_local_k_offsets % " ~ call.k_lane %}
+{% call entry.packed_rows("qkv", "qkv_local_n_offsets", "qkv_local_k_offsets",
+                          "qkv_n", "qkv_local_n_offsets", "qkv_global_k", "qkv_local_k_offsets",
+                          output.local_n_capacity, call.local_k_capacity, call.k_lane,
+                          output.active, call.source_active,
+                          call.k_predicate_redundant, call.source_offset,
+                          [dict(weight="ftt_weight", offset=qkv_offset,
+                                quantization=call.weight_quantization,
+                                scale_offset=call.weight_int8_scale_byte_offset | default(0),
+                                scale_row="(" ~ output.weight_group_start ~ "LL + qkv_n / "
+                                          ~ call.n_lane ~ "LL) * " ~ call.weight_scale_group_rows
+                                          ~ "LL + qkv_n % " ~ call.n_lane ~ "LL")]) %}
+        for (int qkv_i = 0; qkv_i < 4; ++qkv_i) {
+            if (!((qkv_row_mask >> qkv_i) & 1u)) {
+                continue;
+            }
+            const ftt::dim_t qkv_local_n_offsets = qkv_row + qkv_i;
+            const ftt::dim_t qkv_n = qkv_local_n_offsets;
+            ftt_result[{{ output.result_offset | cppexpr }}] =
+                ftt::store_as(ftt_result, qkv_sums0[qkv_i]);
+        }
+{% endcall %}
+    }
+{% endfor %}
+{% endif %}
+}
+{% endif %}
+{% endfor %}

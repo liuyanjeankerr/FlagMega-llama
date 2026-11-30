@@ -26,6 +26,16 @@ main(['--help'])
     assert "--metrics-file" in result.stdout
 
 
+def test_thread_options_split_torch_threads_from_the_worker_team():
+    from flagmega.serving.chat_cli import thread_options
+    assert thread_options(1, None, True) == (1, None)
+    assert thread_options(8, None, True) == (1, 8)
+    assert thread_options(8, None, False) == (8, None)
+    assert thread_options(4, 8, True) == (4, 8)
+    args = create_parser().parse_args(["--artifact", "a", "--checkpoint", "c"])
+    assert args.threads is None and args.workers is None
+
+
 def test_interactive_multiline_stats_reset_and_metrics_file(backend, monkeypatch, tmp_path, capsys):
     from io import StringIO
     from flagmega.serving import chat_cli
@@ -39,7 +49,7 @@ def test_interactive_multiline_stats_reset_and_metrics_file(backend, monkeypatch
 
         def decode(self, tokens, **kwargs):
             return " ".join(map(str, tokens))
-
+    backend.first_step_ms = backend.warmup_ms = 0
     backend.load_ms = backend.prepare_ms = 0
     backend.info = lambda: {"gpu": "test device"}
     monkeypatch.setattr(ArtifactBackend, "load", lambda *args, **kwargs: backend)

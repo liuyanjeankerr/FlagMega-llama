@@ -267,21 +267,25 @@ def _validate_partial_and_view_types(
         assert isinstance(source, DistributedType)
         assert isinstance(combined, DistributedType)
         assert isinstance(view, DistributedType)
-        if any(level != "b" for level in source.placement.hierarchy_levels):
-            raise IRSchemaError("Fused QKV owner reads require a block-only placement.")
         if (
-            source.partial is None
-            or source.partial.reduce_op is not ReduceOp.SUM
-            or not source.partial.axes
+            any(level != "b" for level in source.placement.hierarchy_levels)
             or combined.partial is not None
             or view.partial is not None
             or any(isinstance(policy, SBPPartial) for policy in source.axis_policies)
             or any(isinstance(policy, SBPPartial) for policy in combined.axis_policies)
             or any(isinstance(policy, SBPPartial) for policy in view.axis_policies)
+            or (
+                source.partial is None
+                and (source != combined or any(extent != 1 for extent in source.placement.hierarchy))
+            )
+            or (
+                source.partial is not None
+                and (source.partial.reduce_op is not ReduceOp.SUM or not source.partial.axes)
+            )
         ):
             raise IRSchemaError(
-                f"GatherReduceQKVRoPEWithCache {label} requires a non-empty Sum "
-                "partial input and materialized logical views."
+                f"GatherReduceQKVRoPEWithCache {label} requires materialized "
+                "single-block input or a non-empty Sum-partial input."
             )
         if not (
             source.placement == combined.placement == view.placement
@@ -298,17 +302,18 @@ def _validate_partial_and_view_types(
         )
         if reshaped != view:
             raise IRSchemaError("Fused QKV logical view must be the selected scalar-order-preserving reshape.")
-        split_axes = {
-            axis
-            for policy in source.axis_policies
-            if hasattr(policy, "hierarchy_axes")
-            for axis in policy.hierarchy_axes
-        }
-        if split_axes & set(source.partial.axes):
-            raise IRSchemaError(
-                f"GatherReduceQKVRoPEWithCache {label} placement axes cannot be "
-                "both split and partial."
-            )
+        if source.partial is not None:
+            split_axes = {
+                axis
+                for policy in source.axis_policies
+                if hasattr(policy, "hierarchy_axes")
+                for axis in policy.hierarchy_axes
+            }
+            if split_axes & set(source.partial.axes):
+                raise IRSchemaError(
+                    f"GatherReduceQKVRoPEWithCache {label} placement axes cannot be "
+                    "both split and partial."
+                )
 
 
 def _reshape_physical_value(value, value_type: IRType):

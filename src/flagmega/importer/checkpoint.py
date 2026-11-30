@@ -548,6 +548,13 @@ class GGUFCheckpoint:
     """
 
     _QWEN_PREFIX = "model.language_model."
+    # GGUF architecture -> Hugging Face tensor namespace (self.arch / self._prefix)
+    _ARCHITECTURES = {
+        "qwen35": "model.language_model.",
+        "qwen3next": "model.language_model.",
+        "qwen3": "model.",
+        "dflash": "",
+    }
     _QUANTIZED = frozenset({
         "Q4_0",
         "Q4_1",
@@ -595,6 +602,11 @@ class GGUFCheckpoint:
         self._raw = {tensor.name: tensor for tensor in self._reader.tensors}
         if not self._raw:
             raise ImporterError(f"GGUF checkpoint {self.path} contains no tensors.")
+        self.arch = str(self._metadata("general.architecture", ""))
+        if self.arch not in self._ARCHITECTURES:
+            raise ImporterError(f"GGUF checkpoint architecture {self.arch!r} is not supported; "
+                                f"expected one of {sorted(self._ARCHITECTURES)}.")
+        self._prefix = self._ARCHITECTURES[self.arch]
         self._aliases = self._build_aliases()
         self._virtual_scales: dict[str, str] = {}
         for canonical, raw in self._aliases.items():
@@ -698,7 +710,9 @@ class GGUFCheckpoint:
                 if not np.all(values < 0):
                     raise ImporterError(f"GGUF SSM decay {key!r} must be strictly negative.")
                 values = np.log(-values)
-            elif key.endswith("norm.weight") and not key.endswith("linear_attn.norm.weight"):
+            elif (self.arch != "qwen3" and key.endswith("norm.weight")
+                  and not key.endswith("linear_attn.norm.weight")):
+                # Qwen3.5/3-Next RMSNorm scales by (1 + weight); Qwen3 uses the raw weight.
                 values = values - 1.0
         # Scalar metadata is the only GGUF payload materialized by the loader;
         # copy the read-only memmap before handing it to PyTorch so callers do

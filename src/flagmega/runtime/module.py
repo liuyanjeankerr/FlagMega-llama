@@ -7,6 +7,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import contextmanager
 import os
+import platform
 import re
 from flagmega.runtime.scalar import validate_scalar_argument
 from pathlib import Path
@@ -180,7 +181,7 @@ class GeneratedElementwiseModule(RuntimeModule):
 
     def load(self, device: str = "cuda:0") -> GeneratedElementwiseModule:
         torch = _torch()
-        _validate_artifact_device(torch, device, self.manifest.get("target"))
+        _validate_artifact_device(torch, device, self.manifest.get("target"), self.codegen)
         self._mark_loaded(device)
         return self
 
@@ -538,7 +539,7 @@ class GeneratedTirCallGraphModule(RuntimeModule):
 
     def _load(self, device, *, shared_rdata):
         torch = _torch()
-        _validate_artifact_device(torch, device, self.manifest.get("target"))
+        _validate_artifact_device(torch, device, self.manifest.get("target"), self.codegen)
         window_storage = self.codegen.get("device_window_storage")
         window_storage = None if window_storage is None else str(window_storage)
         if window_storage is not None and not self._needs_device_dptr:
@@ -1386,13 +1387,19 @@ class GeneratedTirCallGraphModule(RuntimeModule):
             raise ArtifactError(
                 "TIR rdata pool size does not match its runtime binding."
             )
-        host = torch.from_file(
-            str(self.artifact / "assets" / str(index["image"])),
-            shared=False,
-            size=int(index["nbytes"]),
-            dtype=torch.uint8,
-        )
-        pool = host.narrow(0, chip * segment_nbytes, segment_nbytes).to(device=device)
+        if (torch.device(device).type == "cpu"
+                and self.codegen.get("triton_readonly_device_layout") is None):
+            pool = _map_readonly_rdata(
+                torch, self.artifact / "assets" / str(index["image"]),
+                int(index["nbytes"]), chip * segment_nbytes, segment_nbytes)
+        else:
+            host = torch.from_file(
+                str(self.artifact / "assets" / str(index["image"])),
+                shared=False,
+                size=int(index["nbytes"]),
+                dtype=torch.uint8,
+            )
+            pool = host.narrow(0, chip * segment_nbytes, segment_nbytes).to(device=device)
         return _triton_readonly_device_pool(pool, self.codegen, self.ir_module)
 
     def _release_resources(self) -> None:
@@ -1758,21 +1765,29 @@ class _GeneratedTirPagedAttentionBase(GeneratedTirCallGraphModule):
         state: PagedAttentionState,
         *,
         dynamic_values: bool = True,
+        additional_tokens: int = 0,
+        expected_tokens: int = 1,
     ) -> None:
         torch = _torch()
         if (
             not isinstance(input_ids, torch.Tensor)
-            or tuple(input_ids.shape) != (1,)
+            or tuple(input_ids.shape) != (expected_tokens,)
             or input_ids.dtype != torch.int32
         ):
-            raise RuntimeContractError("input_ids must be int32[1].")
+            raise RuntimeContractError(f"input_ids must be int32[{expected_tokens}].")
         if not isinstance(state, PagedAttentionState):
             raise RuntimeContractError("state must be PagedAttentionState.")
         if state.config != self._state_config:
             raise RuntimeContractError(
                 "Paged-attention state does not match the final IR ABI."
             )
-        state.validate(dynamic_values=dynamic_values)
+        try:
+            state.validate(
+                dynamic_values=dynamic_values,
+                additional_tokens=additional_tokens,
+            )
+        except EvaluationError as error:
+            raise RuntimeContractError(str(error)) from error
 
     def _entry_buffer_values(
         self,
@@ -1832,7 +1847,9 @@ class GeneratedTirPagedAttentionLayerModule(_GeneratedTirPagedAttentionBase):
     def prepare(self, input_ids, state: PagedAttentionState, *, output=None):
         torch = _torch()
         self._require_loaded()
-        self._validate_inputs(input_ids, state, dynamic_values=True)
+        self._validate_inputs(
+            input_ids, state, dynamic_values=True, additional_tokens=1
+        )
         output_name, output_type = _single_tensor_output(self.ir_module)
         if output is None:
             output = _allocate_tensor(torch, output_type, self._device)
@@ -1843,12 +1860,16 @@ class GeneratedTirPagedAttentionLayerModule(_GeneratedTirPagedAttentionBase):
         return self
 
     def run_into(self, output, input_ids, state: PagedAttentionState, *, stream=None):
-        # prepare() proves content-dependent invariants such as cache capacity
-        # and the physical page table.  A prepared launch may update cache
-        # contents but not its structural ABI; re-running CUDA reductions to
-        # prove the same invariant on every token would put validation kernels
-        # on the decode critical path.
-        self._validate_inputs(input_ids, state, dynamic_values=False)
+        # CPU eager launches revalidate the pending cache write so a repeated
+        # run cannot advance beyond capacity or activate an aliased page.
+        # CUDA graphs retain their prepared structural ABI validation path.
+        is_cpu = _torch().device(self._device).type == "cpu"
+        self._validate_inputs(
+            input_ids,
+            state,
+            dynamic_values=is_cpu,
+            additional_tokens=1 if is_cpu else 0,
+        )
         output_name, output_type = _single_tensor_output(self.ir_module)
         _validate_ir_tensor("output", output, output_type, self._device)
         self._launch_bound(
@@ -1902,7 +1923,9 @@ class GeneratedTirPagedAttentionModelModule(_GeneratedTirPagedAttentionBase):
     ):
         torch = _torch()
         self._require_loaded()
-        self._validate_inputs(input_ids, state, dynamic_values=True)
+        self._validate_inputs(
+            input_ids, state, dynamic_values=True, additional_tokens=1
+        )
         outputs = _named_tensor_outputs(self.ir_module)
         logits_name, logits_type = _output_by_dtype(outputs, DType.FLOAT32)
         token_name, token_type = _output_by_dtype(outputs, DType.INT32)
@@ -1935,7 +1958,13 @@ class GeneratedTirPagedAttentionModelModule(_GeneratedTirPagedAttentionBase):
         hidden=None,
         stream=None,
     ) -> None:
-        self._validate_inputs(input_ids, state, dynamic_values=False)
+        is_cpu = _torch().device(self._device).type == "cpu"
+        self._validate_inputs(
+            input_ids,
+            state,
+            dynamic_values=is_cpu,
+            additional_tokens=1 if is_cpu else 0,
+        )
         outputs = _named_tensor_outputs(self.ir_module)
         logits_name, logits_type = _output_by_dtype(outputs, DType.FLOAT32)
         token_name, token_type = _output_by_dtype(outputs, DType.INT32)
@@ -1965,6 +1994,61 @@ class GeneratedTirPagedAttentionModelModule(_GeneratedTirPagedAttentionBase):
         next_token = _allocate_tensor(torch, token_type, self._device)
         self.run_into(logits, next_token, input_ids, state, hidden=hidden, stream=stream)
         return (logits, next_token, hidden, state) if hidden is not None else (logits, next_token, state)
+
+
+class GeneratedTirPagedAttentionPrefillModule(_GeneratedTirPagedAttentionBase):
+    """Friendly adapter for a fixed-size token chunk returning last-token logits.
+
+    One ``run_into`` appends the whole chunk to the cache and advances the
+    sequence by ``num_tokens``; the logits describe the chunk's final token.
+    """
+
+    result_kind = "logits_state"
+
+    @property
+    def num_tokens(self) -> int:
+        function = self.ir_module.function_map[self.ir_module.entry]
+        parameter = next(
+            self.ir_module.node_map[value].type for value in function.parameters
+            if not isinstance(self.ir_module.node_map[value].type, RefType))
+        return _fixed_shape(logical_type(parameter), "Prefill input_ids")[0]
+
+    def create_outputs(self):
+        torch = _torch()
+        self._require_loaded()
+        return _allocate_tensor(torch, _single_tensor_output(self.ir_module)[1], self._device)
+
+    def _check(self, input_ids, state, logits, *, dynamic_values: bool):
+        self._validate_inputs(
+            input_ids, state, dynamic_values=dynamic_values,
+            additional_tokens=self.num_tokens, expected_tokens=self.num_tokens,
+        )
+        _validate_ir_tensor("logits", logits, _single_tensor_output(self.ir_module)[1], self._device)
+
+    def prepare(self, input_ids, state: PagedAttentionState, *, logits=None):
+        torch = _torch()
+        self._require_loaded()
+        logits_name, logits_type = _single_tensor_output(self.ir_module)
+        if logits is None:
+            logits = _allocate_tensor(torch, logits_type, self._device)
+        self._check(input_ids, state, logits, dynamic_values=True)
+        self._prepare_bound(self._entry_buffer_values(
+            input_ids, state, {logits_name: logits}
+        ))
+        return self
+
+    def run_into(self, logits, input_ids, state: PagedAttentionState, *, stream=None):
+        self._check(input_ids, state, logits, dynamic_values=_torch().device(self._device).type == "cpu")
+        logits_name, _ = _single_tensor_output(self.ir_module)
+        self._launch_bound(
+            self._entry_buffer_values(input_ids, state, {logits_name: logits}),
+            stream=stream,
+        )
+
+    def run(self, input_ids, state: PagedAttentionState, *, stream=None):
+        logits = self.create_outputs()
+        self.run_into(logits, input_ids, state, stream=stream)
+        return logits, state
 
 
 class GeneratedTirCompositeModelModule(GeneratedTirCallGraphModule):
@@ -2378,6 +2462,7 @@ def tir_runtime_type(ir_module):
         for value in function.parameters
         if isinstance(ir_module.node_map[value].type, RefType)
     )
+    tokens = 1
     if reference_types:
         tensor_parameters = tuple(
             logical_type(ir_module.node_map[value].type)
@@ -2385,21 +2470,32 @@ def tir_runtime_type(ir_module):
             if not isinstance(ir_module.node_map[value].type, RefType)
         )
         # State field names alone do not establish the convenience ABI. These
-        # wrappers accept one int32 token, not arbitrary tensors or prefill
-        # batches. Such entries expose the same kernel through the raw ABI.
+        # wrappers accept int32 token vectors, not arbitrary tensors; a
+        # multi-token chunk is only the paged-attention prefill adapter's
+        # logits entry. Other entries expose the kernel through the raw ABI.
         if (
             len(tensor_parameters) != 1
             or not isinstance(tensor_parameters[0], TensorType)
             or tensor_parameters[0].dtype != DType.INT32
             or not all(axis.is_fixed for axis in tensor_parameters[0].shape)
-            or tuple(axis.fixed_value for axis in tensor_parameters[0].shape) != (1,)
+            or len(tensor_parameters[0].shape) != 1
+            or tensor_parameters[0].shape[0].fixed_value < 1
         ):
             return GeneratedTirCallGraphModule
+        tokens = tensor_parameters[0].shape[0].fixed_value
     reference_fields = (
         frozenset(name for name, _ in reference_types[0].fields)
         if len(reference_types) == 1
         else frozenset()
     )
+    if reference_fields != {
+        "kv_caches",
+        "query_start_loc",
+        "seq_lens",
+        "slot_mapping",
+        "block_table",
+    } and tokens != 1:
+        return GeneratedTirCallGraphModule
     if reference_fields == {"convolution", "recurrent"}:
         return GeneratedTirGatedDeltaNetModule
     if reference_fields == {
@@ -2410,6 +2506,16 @@ def tir_runtime_type(ir_module):
         "block_table",
     }:
         tensor_outputs = _named_tensor_outputs(ir_module)
+        if tokens > 1:
+            # The prefill ABI is structural too: last-token row logits only.
+            try:
+                logits_name, logits_type = _output_by_dtype(tensor_outputs, DType.FLOAT32)
+            except ArtifactError:
+                return GeneratedTirCallGraphModule
+            if len(tensor_outputs) == 1 and logits_type.rank == 2 and logits_type.shape[0].is_fixed \
+                    and logits_type.shape[0].fixed_value == 1:
+                return GeneratedTirPagedAttentionPrefillModule
+            return GeneratedTirCallGraphModule
         runtime_type = (
             GeneratedTirPagedAttentionModelModule
             if len(tensor_outputs) == 2
@@ -2432,6 +2538,28 @@ def _torch():
     except ImportError as error:
         raise RuntimeContractError("FlagMega generated runtime requires PyTorch tensor/storage APIs.") from error
     return torch
+
+
+def _map_readonly_rdata(torch, path, nbytes, offset, segment_nbytes):
+    """Map one verified rdata image read-only instead of copying it into RSS.
+
+    The digest above already streamed the file, so its pages are hot in the OS
+    page cache and every process serving this artifact shares them.  The image
+    must never be permuted in place: a write faults instead of corrupting it.
+    """
+
+    import mmap
+    import warnings
+
+    with open(path, "rb") as image:
+        if os.fstat(image.fileno()).st_size != nbytes:
+            raise ArtifactError("Readonly rdata image size does not match its index.")
+        mapping = mmap.mmap(image.fileno(), nbytes, access=mmap.ACCESS_READ)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        host = torch.frombuffer(mapping, dtype=torch.uint8)
+    host._readonly_mapping = mapping
+    return host.narrow(0, offset, segment_nbytes)
 
 
 def _triton_readonly_device_pool(pool, codegen, module):
@@ -2675,8 +2803,82 @@ def _torch_dtype(torch, dtype):
         raise ArtifactError(f"Runtime cannot materialize dtype {scalar!r}.") from error
 
 
-def _validate_artifact_device(torch, device: str, target: object) -> None:
+def _cpu_host_isa() -> frozenset[str] | None:
+    try:
+        cpuinfo = Path("/proc/cpuinfo").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    features: set[str] = set()
+    for line in cpuinfo.splitlines():
+        name, separator, value = line.partition(":")
+        if separator and name.strip().lower() == "features":
+            features.update(value.split())
+    return frozenset(features)
+
+
+def _validate_artifact_device(
+    torch,
+    device: str,
+    target: object,
+    codegen: Mapping[str, object] | None = None,
+) -> None:
     target = str(target or "")
+    if target == "cpu-aarch64":
+        if torch.device(device).type != "cpu":
+            raise RuntimeContractError(f"CPU artifact target {target!r} requires a CPU device, got {device!r}.")
+        contract = codegen.get("cpu_execution") if isinstance(codegen, Mapping) else None
+        if not isinstance(contract, Mapping):
+            raise RuntimeContractError(
+                "CPU Artifact has no execution/ISA contract; rebuild it with the current backend."
+            )
+        from flagmega.codegen.cpp.build import (
+            CPU_WORKER_EXECUTION_POLICY,
+            validate_cpu_execution_policy,
+            validate_weight_quantization_contract,
+        )
+        policy = contract.get("execution_policy")
+        try:
+            _, worker_count = validate_cpu_execution_policy(
+                policy, contract.get("worker_count")
+            )
+        except (TypeError, ValueError) as error:
+            raise RuntimeContractError(str(error)) from error
+        try:
+            quantization = validate_weight_quantization_contract(
+                contract.get("weight_quantization"), policy
+            )
+        except ValueError as error:
+            raise RuntimeContractError(str(error)) from error
+        if quantization != contract.get("weight_quantization"):
+            raise RuntimeContractError(
+                "CPU Artifact weight quantization is inconsistent with its execution policy."
+            )
+        if contract.get("worker_count") not in (None, worker_count):
+            raise RuntimeContractError(
+                "CPU Artifact worker_count is inconsistent with its execution policy."
+            )
+        if policy == CPU_WORKER_EXECUTION_POLICY and contract.get("worker_count") != worker_count:
+            raise RuntimeContractError("CPU worker Artifact requires an explicit worker_count.")
+        if contract.get("target_architecture") != "aarch64":
+            raise RuntimeContractError("CPU Artifact target architecture must be aarch64.")
+        if platform.machine().lower() not in {"arm64", "aarch64"}:
+            raise RuntimeContractError(
+                f"CPU Artifact requires an aarch64 host, got {platform.machine()!r}."
+            )
+        required_isa = contract.get("required_isa")
+        if not isinstance(required_isa, (list, tuple)) or any(
+            not isinstance(feature, str) for feature in required_isa
+        ):
+            raise RuntimeContractError("CPU Artifact has an invalid ISA requirement list.")
+        if required_isa:
+            host_isa = _cpu_host_isa()
+            missing = set(required_isa) if host_isa is None else set(required_isa) - host_isa
+            if missing:
+                raise RuntimeContractError(
+                    "CPU Artifact requires unsupported or undetectable host ISA features: "
+                    + ", ".join(sorted(missing))
+                )
+        return
     if not device.startswith("cuda") or not torch.cuda.is_available():
         raise RuntimeContractError(f"Executable target {target!r} requires a CUDA-compatible device, got {device!r}.")
     # ROCm/HIP GPUs report through the "cuda" device namespace. An RDNA artifact

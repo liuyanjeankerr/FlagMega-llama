@@ -13,8 +13,8 @@ from flagmega.passes.tir.fuse_distributed_ops import fuse_distributed_ops
 
 def qkv_statistics_graph(*, shared_stats=False, narrowing=False, use_mean=False, head_dim=64, rotary_dim=None,
                          heads_tuple=(4, 2, 2), dimension_sharded=False, hierarchy_levels="bb",
-                         partial_dtype="bfloat16"):
-    mesh = fm.Placement((2, 2), "yx", hierarchy_levels)
+                         partial_dtype="bfloat16", mesh_shape=(2, 2)):
+    mesh = fm.Placement(mesh_shape, "yx", hierarchy_levels)
     broad = fm.SBP.broadcast()
     vector = fm.vector_type("bfloat16", (8, ))
     fields = tuple(

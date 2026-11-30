@@ -1,0 +1,38 @@
+// flagmega-kernel: embedding/decode platform=cpu_worker
+#include <ftt/quantized_ops.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "embedding" and call.variant == "decode" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates(worker=true) }}
+{{ entry.worker_identity() }}
+    auto *const ftt_indices = {{ call.indices | cppexpr }};
+    auto *const ftt_weight = {{ call.weight | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+    for (ftt::dim_t embedding_row = 0; embedding_row < {{ call.rows }}LL; ++embedding_row) {
+        if (!({{ call.row_active | cppexpr }})) continue;
+        const ftt::dim_t token_id = static_cast<ftt::dim_t>(ftt_indices[{{ call.indices_offset | cppexpr }}]);
+        if (token_id < 0 || token_id >= {{ call.vocab_size }}LL) {
+            __builtin_trap();
+        }
+{{ entry.strided_loop("local_offsets", call.local_capacity) }} {
+            if (!(local_offsets < ({{ call.active | cppexpr }}))) continue;
+            float value = 0.0f;
+            if (token_id != {{ call.padding_idx }}LL) {
+{% if call.weight_encoding in ("IQ4_XS", "Q4_K", "Q4_0", "Q4_1", "Q6_K") %}
+                const auto *row = reinterpret_cast<const unsigned char *>(ftt_weight)
+                    + ({{ call.native_weight_row_offset | cppexpr }});
+                value = ftt::quantized::decode<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+                    row, {{ call.global_feature | cppexpr }});
+{% else %}
+                value = ftt::to_float(ftt_weight[{{ call.weight_offset | cppexpr }}]);
+{% endif %}
+            }
+            if ({{ call.writer_active | cppexpr }}) {
+                ftt_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_result, value);
+            }
+        }
+    }
+}
+{% endif %}
+{% endfor %}

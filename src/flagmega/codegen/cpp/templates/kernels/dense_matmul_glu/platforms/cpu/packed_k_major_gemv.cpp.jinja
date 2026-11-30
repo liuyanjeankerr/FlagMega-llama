@@ -1,0 +1,108 @@
+// flagmega-kernel: dense_matmul_glu/packed_k_major_gemv platform=cpu
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "dense_matmul_glu" and call.variant == "packed_k_major_gemv" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    auto *const ftt_source = {{ call.source | cppexpr }};
+    auto *const ftt_gate_weight = {{ call.gate_weight | cppexpr }};
+    auto *const ftt_up_weight = {{ call.up_weight | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+{% if call.local_m_capacity | default(1) != 1 %}
+    for (ftt::dim_t dense_glu_local_m = 0;
+         dense_glu_local_m < {{ call.local_m_capacity }}LL; ++dense_glu_local_m) {
+{% endif %}
+    for (ftt::dim_t dense_glu_local_n_offsets = ftt_thread;
+         dense_glu_local_n_offsets < {{ call.local_n_capacity }}LL;
+         dense_glu_local_n_offsets += ftt_threads) {
+        const ftt::dim_t dense_glu_global_n = {{ call.global_n | cppexpr }};
+        (void)dense_glu_global_n;
+        if (!({{ call.result_active | cppexpr }})) {
+            continue;
+        }
+        float dense_glu_gate_sum = 0.0f;
+        float dense_glu_up_sum = 0.0f;
+        for (ftt::dim_t dense_glu_k_base = 0;
+             dense_glu_k_base < {{ call.local_k_capacity }}LL;
+             dense_glu_k_base += 2) {
+            float dense_glu_gate_products[2];
+            float dense_glu_up_products[2];
+            int dense_glu_pair_count = 0;
+            for (ftt::dim_t dense_glu_local_k_offsets = dense_glu_k_base;
+                 dense_glu_local_k_offsets < dense_glu_k_base + 2
+                     && dense_glu_local_k_offsets < {{ call.local_k_capacity }}LL;
+                 ++dense_glu_local_k_offsets) {
+                const ftt::dim_t dense_glu_global_k = {{ call.global_k | cppexpr }};
+                (void)dense_glu_global_k;
+                if (!({{ call.source_active | cppexpr }})) {
+                    continue;
+                }
+                const float dense_glu_source_value =
+                    ftt::to_float(ftt_source[{{ call.source_offset | cppexpr }}]);
+                ftt::dim_t dense_glu_gate_weight_offset =
+                    {{ call.gate_weight_offset | cppexpr }};
+                ftt::dim_t dense_glu_up_weight_offset =
+                    {{ call.up_weight_offset | cppexpr }};
+{% if call.cpp_shard_major_weight | default(false) %}
+                dense_glu_gate_weight_offset =
+                    ((dense_glu_gate_weight_offset % {{ call.canonical_weight_group_stride }}LL)
+                        / {{ call.weight_group_stride }}LL)
+                        * {{ call.canonical_weight_group_stride }}LL
+                    + (dense_glu_gate_weight_offset / {{ call.canonical_weight_group_stride }}LL)
+                        * {{ call.weight_group_stride }}LL
+                    + dense_glu_gate_weight_offset % {{ call.weight_group_stride }}LL;
+                dense_glu_up_weight_offset =
+                    ((dense_glu_up_weight_offset % {{ call.canonical_weight_group_stride }}LL)
+                        / {{ call.weight_group_stride }}LL)
+                        * {{ call.canonical_weight_group_stride }}LL
+                    + (dense_glu_up_weight_offset / {{ call.canonical_weight_group_stride }}LL)
+                        * {{ call.weight_group_stride }}LL
+                    + dense_glu_up_weight_offset % {{ call.weight_group_stride }}LL;
+{% endif %}
+                dense_glu_gate_products[dense_glu_pair_count] = ftt::cpu_bf16_mul_rno(
+                    ftt::to_float(ftt_gate_weight[dense_glu_gate_weight_offset]),
+                    dense_glu_source_value);
+                dense_glu_up_products[dense_glu_pair_count++] = ftt::cpu_bf16_mul_rno(
+                    ftt::to_float(ftt_up_weight[dense_glu_up_weight_offset]),
+                    dense_glu_source_value);
+            }
+            if (dense_glu_pair_count == 2) {
+                dense_glu_gate_sum = ftt::cpu_bf16_dot_pair_rno(
+                    dense_glu_gate_sum,
+                    dense_glu_gate_products[0], dense_glu_gate_products[1]);
+                dense_glu_up_sum = ftt::cpu_bf16_dot_pair_rno(
+                    dense_glu_up_sum,
+                    dense_glu_up_products[0], dense_glu_up_products[1]);
+            } else if (dense_glu_pair_count == 1) {
+                dense_glu_gate_sum = ftt::cpu_bf16_add_rno(
+                    dense_glu_gate_sum, dense_glu_gate_products[0]);
+                dense_glu_up_sum = ftt::cpu_bf16_add_rno(
+                    dense_glu_up_sum, dense_glu_up_products[0]);
+            }
+        }
+        const float dense_glu_gate =
+            ftt::to_float(ftt::store_as(ftt_result, dense_glu_gate_sum));
+        const float dense_glu_up =
+            ftt::to_float(ftt::store_as(ftt_result, dense_glu_up_sum));
+        float dense_glu_activated =
+            dense_glu_gate * ftt::sigmoid(dense_glu_gate);
+{% if call.round_activation | default(true) %}
+        dense_glu_activated =
+            ftt::to_float(ftt::store_as(ftt_result, dense_glu_activated));
+{% endif %}
+        ftt_result[{{ call.result_offset | cppexpr }}] =
+            ftt::store_as(ftt_result, dense_glu_activated * dense_glu_up);
+{% if cpu_attention_diagnostic and call.call == cpu_attention_diagnostic.gate_up_call %}
+        if (_ftt_attention_diagnostic_active) {
+            _ftt_gate_up_diagnostic[dense_glu_global_n] =
+                ftt_result[{{ call.result_offset | cppexpr }}];
+        }
+{% endif %}
+    }
+{% if call.local_m_capacity | default(1) != 1 %}
+    }
+{% endif %}
+}
+{% endif %}
+{% endfor %}

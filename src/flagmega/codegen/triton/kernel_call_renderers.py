@@ -79,6 +79,8 @@ from flagmega.ir.ops.math._block_scaled import (
     normalize_block_scaled_precision,
     normalize_glu_activation_quantization,
 )
+from flagmega.ir.ops.math._quantized import BLOCK_BYTES as GGUF_BLOCK_BYTES
+from flagmega.ir.ops.math._quantized import BLOCK_ELEMENTS as GGUF_BLOCK_ELEMENTS
 
 
 
@@ -751,7 +753,7 @@ def _embedding_call(raw) -> dict[str, object]:
     encoding = raw.get("semantic_attrs", {}).get("weight_encoding")
     if encoding is not None:
         declared = tuple(raw.get("semantic_attrs", {}).get("output_lanes", ()))
-        if (encoding not in {"IQ4_XS", "Q4_K", "Q8_0"} or weight["abi"].get("scalar_dtype") != "uint8"
+        if (encoding not in {"IQ4_XS", "Q4_K", "Q4_0", "Q4_1", "Q6_K", "Q8_0"} or weight["abi"].get("scalar_dtype") != "uint8"
                 or tuple(weight["abi"].get("scalar_lane_shape", ()))
                 or (result_abi.get("scalar_dtype") != "bfloat16" and not raw.get("semantic_attrs", {}).get("post_ops"))
                 or tuple(result_abi.get("scalar_lane_shape", ())) != declared
@@ -798,14 +800,13 @@ def _embedding_call(raw) -> dict[str, object]:
     hidden = _static_shape(weight_abi, "logical_shape")[1]
     block_bytes = 0
     if encoding is not None:
-        from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements
-
-        block_bytes = BLOCK_BYTES[encoding]
+        block_bytes = GGUF_BLOCK_BYTES[encoding]
         if hidden % block_bytes:
             raise CodegenError("Native GGUF embedding has an incomplete packed row.")
         if encoding == "Q8_0" and tuple(weight_abi["scalar_storage_strides"])[-1] != 1:
             raise CodegenError("Q8_0 embedding requires contiguous bytes within each row.")
-        hidden = hidden // block_bytes * block_elements(encoding)
+        hidden = hidden // block_bytes * GGUF_BLOCK_ELEMENTS[encoding]
+    row_bytes = 0 if encoding is None else hidden // GGUF_BLOCK_ELEMENTS[encoding] * block_bytes
     post = producer_post_program(raw, "value")
     local_capacity = local_shape[-1] * lanes
     tile = int(raw["parameters"]["elements_per_program"])
@@ -842,6 +843,8 @@ def _embedding_call(raw) -> dict[str, object]:
         encoding,
         "weight_block_bytes":
         block_bytes,
+        "weight_row_bytes":
+        row_bytes,
         "weight_hidden":
         hidden,
     }
@@ -1063,7 +1066,7 @@ def _block_fp8_call(raw) -> dict[str, object]:
         owner="TIR block-FP8",
     )
     encoding = raw.get("semantic_attrs", {}).get("weight_encoding")
-    if encoding not in (None, "IQ4_XS", "Q4_K", "Q8_0", "Q6_K"):
+    if encoding not in (None, "IQ4_XS", "Q4_K", "Q4_0", "Q4_1", "Q6_K", "Q8_0"):
         raise CodegenError(f"Unsupported native GGUF weight encoding {encoding!r}.")
     try:
         precision = normalize_block_scaled_precision(raw["semantic_attrs"], "TIR block-FP8")
@@ -1106,8 +1109,9 @@ def _block_fp8_call(raw) -> dict[str, object]:
             raise CodegenError(f"{encoding} GEMV requires complete K{block_elements_k} blocks in contiguous "
                                "UINT8 rows and full local K.")
     elif encoding is not None:
-        if global_k_size % 256:
-            raise CodegenError("Native GGUF quantized GEMV requires K divisible by 256.")
+        if global_k_size % GGUF_BLOCK_ELEMENTS[encoding]:
+            raise CodegenError(f"Native GGUF {encoding} quantized GEMV requires K divisible by "
+                               f"{GGUF_BLOCK_ELEMENTS[encoding]}.")
         if value_domain["capacity"] != global_k_size:
             # The packed kernel walks whole GGUF blocks from K = 0.
             raise CodegenError("Native GGUF quantized GEMV requires an unsharded K axis.")
@@ -1296,7 +1300,7 @@ def _matmul_glu_call(raw) -> dict[str, object]:
     up_encoding = raw.get("semantic_attrs", {}).get("up_weight_encoding")
     if gate_encoding != up_encoding:
         raise CodegenError("Native GGUF MatMulGlu requires matching gate/up encodings.")
-    if gate_encoding not in (None, "IQ4_XS", "Q4_K"):
+    if gate_encoding not in (None, "IQ4_XS", "Q4_K", "Q4_0", "Q4_1", "Q6_K"):
         raise CodegenError(f"Unsupported native GGUF MatMulGlu encoding {gate_encoding!r}.")
     try:
         precision = normalize_glu_activation_quantization(raw.get("semantic_attrs", {}), "TIR MatMulGlu")
@@ -1315,8 +1319,9 @@ def _matmul_glu_call(raw) -> dict[str, object]:
                              for scale in (gate_scale, up_scale))):
         raise CodegenError("SM90 reciprocal MatMulGlu requires scalar BF16 activations, FP8 weights and FP32 scales.")
     if gate_encoding is not None:
-        if global_k_size % 256:
-            raise CodegenError("Native GGUF quantized MatMulGlu requires K divisible by 256.")
+        if global_k_size % GGUF_BLOCK_ELEMENTS[gate_encoding]:
+            raise CodegenError(f"Native GGUF {gate_encoding} quantized MatMulGlu requires K divisible by "
+                               f"{GGUF_BLOCK_ELEMENTS[gate_encoding]}.")
         if value_domain["capacity"] != global_k_size:
             # The packed kernel walks whole GGUF blocks from K = 0.
             raise CodegenError("Native GGUF quantized MatMulGlu requires an unsharded K axis.")
@@ -6414,6 +6419,7 @@ def _encode_qkv_rope_with_cache(
     v,
     *,
     partial_sources=None,
+    inline_stats=False,
 ) -> dict[str, object]:
     """Build the apply-only context for materialized QKV and statistics."""
 
@@ -6435,7 +6441,7 @@ def _encode_qkv_rope_with_cache(
     k_axis = _normalized_axis(attrs, "k_axis", len(qkv_layout))
     q_context = _qkv_norm_rope_context(
         q,
-        _buffer(raw, "inputs", "q_stats") if partial_sources is None else None,
+        _buffer(raw, "inputs", "q_stats") if not inline_stats else None,
         q_scale,
         q_bias,
         cosine,
@@ -6453,7 +6459,7 @@ def _encode_qkv_rope_with_cache(
     )
     k_context = _qkv_norm_rope_context(
         k,
-        _buffer(raw, "inputs", "k_stats") if partial_sources is None else None,
+        _buffer(raw, "inputs", "k_stats") if not inline_stats else None,
         k_scale,
         k_bias,
         cosine,

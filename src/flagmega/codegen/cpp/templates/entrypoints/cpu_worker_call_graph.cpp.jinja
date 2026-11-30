@@ -1,0 +1,144 @@
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+
+static int ftt_selected_workers = {{ worker_count }};
+
+{# Every worker runs the whole event list inside one parallel region opened by
+   `flagmega_launch`: one fork/join per launch instead of one per kernel event,
+   with an explicit barrier where each event's region used to join. Kernels the
+   schedule keeps in one region (no `barrier` event between them) run
+   concurrently and rendezvous once, after the last of them. #}
+{% macro worker_events_body(events) -%}
+    ftt::arch::cpu_detail::validate_launch_team(
+        ftt_selected_workers,
+#if defined(_OPENMP)
+        omp_get_num_threads(), omp_get_thread_num());
+#else
+        1, 0);
+#endif
+{{ entry.team_barrier() }}
+    if (ftt::arch::cpu_detail::launch_failed()) {
+        return;
+    }
+{% for event in events %}
+{% if event.kind == "tir.kernel_call" %}
+{% set joins = loop.last or loop.nextitem.kind == "barrier"
+                or (loop.nextitem.participation_active | default("True")) != (event.participation_active | default("True")) %}
+    if ({{ event.participation_active | default("True") | cppexpr }}) {
+        {{ event.symbol }}({{ event.arguments }});
+{% if joins %}
+{{ entry.team_barrier() }}
+{% endif %}
+        if (ftt::arch::cpu_detail::launch_failed()) {
+            return;
+        }
+    }
+{% elif event.kind == "function_call" %}
+{% set callee_symbol = event.symbol | replace("__consumer", "") %}
+    if ({{ event.participation_active | default("True") | cppexpr }}) {
+        {{ callee_symbol }}({{ event.arguments | cppargs }});
+        if (ftt::arch::cpu_detail::launch_failed()) {
+            return;
+        }
+    }
+{% elif event.kind == "barrier" %}
+    // A device function's events are joined by the barriers above; its caller
+    // returns only after the last one.
+{% endif %}
+{% endfor %}
+{%- endmacro %}
+
+{% for definition in device_functions | default(()) %}
+static void {{ definition.symbol }}(
+{% for argument in definition.signature_arguments %}
+    {{ entry.parameter(argument) }}{{ "," if not loop.last }}
+{% endfor %}
+);
+{% endfor %}
+
+{% for definition in device_functions | default(()) %}
+static void {{ definition.symbol }}(
+{% for argument in definition.signature_arguments %}
+    {{ entry.parameter(argument) }}{{ "," if not loop.last }}
+{% endfor %}
+) {
+{% for argument in definition.signature_arguments %}
+    (void){{ argument }};
+{% endfor %}
+{{ entry.mesh_coordinates(worker=true) }}
+{{ worker_events_body(definition.schedule.consumer_events) }}
+}
+
+{% endfor %}
+static void {{ symbol }}(
+{% for argument in signature_arguments %}
+    {{ entry.parameter(argument) }}{{ "," if not loop.last }}
+{% endfor %}
+) {
+{% for argument in signature_arguments %}
+    (void){{ argument }};
+{% endfor %}
+{{ entry.mesh_coordinates(worker=true) }}
+{{ worker_events_body(entry_events) }}
+}
+
+extern "C" int flagmega_launch(void **arguments, void *stream) {
+    if (arguments == nullptr) {
+        return -1;
+    }
+    (void)stream;
+    constexpr int ftt_compiled_workers = {{ worker_count }};
+    if (ftt_compiled_workers <= 0
+        || ftt_compiled_workers > ftt::arch::CPU_MAX_TEAM_THREADS) {
+        return -2;
+    }
+    std::lock_guard<std::mutex> ftt_launch_guard(ftt::arch::cpu_detail::launch_mutex);
+    const int ftt_requested_workers = ftt_selected_workers;
+    if (ftt_requested_workers <= 0 || ftt_requested_workers > ftt_compiled_workers) {
+        return -2;
+    }
+    ftt::arch::cpu_detail::prepare_launch();
+    const bool ftt_trace = ftt::arch::cpu_trace_enabled();
+    const auto ftt_t0 = ftt::arch::cpu_trace_clock();
+    if (ftt_trace) {
+        std::fprintf(stderr, "[ftt-cpu-worker] enter {{ symbol }} workers=%d\n",
+                     ftt_requested_workers);
+    }
+#pragma omp parallel num_threads(ftt_requested_workers)
+    {
+    {{ symbol }}(
+{% for argument in signature_arguments %}
+        reinterpret_cast<{{ argument_types[argument].type }} *>(arguments[{{ loop.index0 }}]){{ "," if not loop.last }}
+{% endfor %}
+    );
+    }
+    if (ftt_trace) {
+        std::fprintf(stderr, "[ftt-cpu-worker] {{ symbol }} workers=%d %.3fs status=%d\\n",
+                     ftt_requested_workers, ftt::arch::cpu_trace_seconds(ftt_t0),
+                     ftt::arch::cpu_detail::launch_status.load());
+    }
+    return ftt::arch::cpu_detail::launch_status.load();
+}
+
+extern "C" int flagmega_argument_count() { return {{ signature_arguments | length }}; }
+
+extern "C" int flagmega_abi_version() { return FLAGMEGA_CPP_ABI_VERSION; }
+
+extern "C" const char *flagmega_execution_policy() { return "{{ execution_policy }}"; }
+
+extern "C" int flagmega_worker_count() { return {{ worker_count }}; }
+
+extern "C" const char *flagmega_weight_quantization() { return "{{ weight_quantization | default("bf16") }}"; }
+
+extern "C" int flagmega_set_worker_count(int count) {
+    if (count <= 0 || count > {{ worker_count }}) {
+        return -2;
+    }
+    std::lock_guard<std::mutex> guard(ftt::arch::cpu_detail::launch_mutex);
+    ftt_selected_workers = count;
+    return 0;
+}
+
+extern "C" int flagmega_selected_worker_count() {
+    std::lock_guard<std::mutex> guard(ftt::arch::cpu_detail::launch_mutex);
+    return ftt_selected_workers;
+}

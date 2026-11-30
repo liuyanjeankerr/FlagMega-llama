@@ -1,0 +1,10 @@
+// flagmega-kernel: dense_matmul/split_k_packed_k_major_gemv platform=generic
+{# Same packed GEMV body as split_k_n_packed_k_major_gemv: the two variants
+   differ in the distribution contract (reduction_split over the K partials
+   vs output_reduction_split), which the schedule and the partial-combine
+   boundary express, not this kernel body. The Triton backend renders the two
+   from one body too, differing only in names. #}
+{% set dense_matmul_variant = "split_k_packed_k_major_gemv" %}
+{% if render_calls is defined %}
+{% include "kernels/dense_matmul/_function.cpp.jinja" %}
+{% endif %}

@@ -76,6 +76,10 @@ def _native_gguf_applicable(implementation, native_quant) -> bool:
     # implementation must not serve a block-FP8 (activation-quantizing) call.
     if native_quant is not None:
         return implementation.variant == "simt"
+    # A native-only implementation decodes integer blocks without fp8
+    # activations, so it never serves an FP8-weight node.
+    if implementation.contract.get("native_weight_encoding", False):
+        return False
     return implementation.contract.get("weight_encoding") != "gguf_native"
 
 
@@ -104,6 +108,8 @@ class BlockFp8CandidateProvider:
         if not candidates:
             return None
         return _proposal(candidates, context.choose_default("block_fp8", candidates))
+
+
 
 
 def _supports_chip_projection_blocks(node, context):

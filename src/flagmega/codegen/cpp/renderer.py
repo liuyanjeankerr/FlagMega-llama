@@ -23,6 +23,10 @@ import hashlib
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from flagmega.codegen.cpp.build import (
+    CPU_EXECUTION_POLICY,
+    CPU_WORKER_EXECUTION_POLICY,
+)
 from flagmega.codegen.cpp.templates import (
     CppKernelTemplateSpec,
     CppTemplateRegistry,
@@ -30,6 +34,11 @@ from flagmega.codegen.cpp.templates import (
 from flagmega.codegen.triton.tir_package import describe_tir_package
 from flagmega.errors import CodegenError
 from flagmega.ir import IRModule, verify_buffer_plan, verify_module
+from flagmega.weight_quantization import (
+    INT8_WEIGHT_QUANTIZATION,
+    int8_weight_buffers,
+    uses_int8_weights,
+)
 
 if TYPE_CHECKING:
     from flagmega.diagnostics import Dumper
@@ -211,8 +220,18 @@ def _target_capability(architecture: str):
 def _cpp_block_threads(descriptor, capability) -> int:
     # Preserve the measured COREX default. NVIDIA follows the saved physical
     # launch plan instead of inheriting a 16-warp, 64-lane Iluvatar setting.
-    default = (CPP_BLOCK_THREADS if descriptor["platform"] == "corex"
-               else int(descriptor["num_warps"]) * int(capability.warp_size))
+    # CPU emulation runs the whole mesh as one OpenMP team, and every barrier
+    # rendezvous costs a park/wake pair per emulated thread, so the team width
+    # (mesh x block_threads) is the dominant cost term on a small-core host:
+    # one warp per block keeps a 4x4 mesh at 1024 threads. The templates
+    # parameterize every lane/warp count off block_threads, so this changes
+    # only the work partition, not the result.
+    if descriptor["platform"] == "corex":
+        default = CPP_BLOCK_THREADS
+    elif descriptor["platform"] == "cpu":
+        default = int(capability.warp_size)
+    else:
+        default = int(descriptor["num_warps"]) * int(capability.warp_size)
     try:
         threads = int(os.environ.get("FLAGMEGA_CPP_BLOCK_THREADS", default))
     except ValueError as error:
@@ -222,6 +241,20 @@ def _cpp_block_threads(descriptor, capability) -> int:
             f"C++ block_threads={threads} must be a positive multiple of the target "
             f"warp size {capability.warp_size}, at most {capability.max_threads_per_block}.")
     return threads
+
+
+def _cpu_diagnostic_pools(descriptor) -> dict[str, dict[str, int]]:
+    names = tuple(str(value) for value in descriptor.get("signature_arguments", ()))
+    result: dict[str, dict[str, int]] = {}
+    for pool in descriptor.get("runtime_binding", {}).get("pools", ()):
+        name = str(pool["name"])
+        if name not in {"workspace", "block_local_data"}:
+            continue
+        result[name] = {
+            "argument_index": names.index(name),
+            "nbytes": int(pool["nbytes"]),
+        }
+    return result
 
 
 def describe_cpp_package(module: IRModule) -> dict[str, object]:
@@ -235,6 +268,15 @@ def describe_cpp_package(module: IRModule) -> dict[str, object]:
     # is not a buffer at all. Ask the shared descriptor for the unpooled
     # convention rather than teaching every template to undo it.
     descriptor = dict(describe_tir_package(module, pool_function_arguments=False))
+    worker_execution = (
+        descriptor.get("platform") == "cpu"
+        and module.metadata.get("execution_policy") == CPU_WORKER_EXECUTION_POLICY
+    )
+    if worker_execution and descriptor.get("programs"):
+        raise CodegenError(
+            "cpu-worker/v1 does not support native program packages.",
+            stage=module.stage,
+        )
     if 'counter_epoch_plan' in module.metadata and (
             not descriptor.get('programs') or descriptor.get('platform') != 'nvidia'):
         raise CodegenError('Counter epoch plans require a serial NVIDIA program package.', stage=module.stage)
@@ -249,33 +291,183 @@ def _describe_cpp_entry(module, descriptor):
     platform = str(descriptor.get("platform", ""))
     architecture = str(descriptor.get("target_architecture", ""))
     registry = CppTemplateRegistry()
+    execution_policy = (
+        module.metadata.get("execution_policy", CPU_EXECUTION_POLICY)
+        if platform == "cpu" else CPU_EXECUTION_POLICY
+    )
+    if platform == "cpu" and execution_policy not in {
+        CPU_EXECUTION_POLICY, CPU_WORKER_EXECUTION_POLICY
+    }:
+        raise CodegenError(
+            f"Unsupported CPU execution policy {execution_policy!r}.",
+            stage=module.stage,
+        )
+    worker_execution = execution_policy == CPU_WORKER_EXECUTION_POLICY and platform == "cpu"
+    worker_count = int(module.metadata.get("worker_count", 0))
+    if worker_execution:
+        if tuple(descriptor.get("grid", ())) != (1, 1, 1):
+            raise CodegenError(
+                "cpu-worker/v1 only supports single-block grid entries.",
+                stage=module.stage,
+            )
+        events = list(descriptor.get("entry_events", ()))
+        for definition in descriptor.get("device_functions", ()):
+            events.extend(definition.get("schedule", {}).get("consumer_events", ()))
+        unsupported_events = tuple(
+            str(event.get("kind")) for event in events
+            if event.get("kind") not in {"tir.kernel_call", "function_call", "barrier"}
+        )
+        if unsupported_events:
+            raise CodegenError(
+                "cpu-worker/v1 does not support entry event(s) "
+                f"{list(dict.fromkeys(unsupported_events))}.",
+                stage=module.stage,
+            )
+        if any(
+            call.get("family") == "paged_attention_partial"
+            and call.get("probability_rounding", "normalized") == "normalized"
+            and int(call.get("context_shards", 1)) != 1
+            for call in descriptor.get("render_calls", ())
+        ):
+            raise CodegenError(
+                "cpu-worker/v1 normalized paged attention requires one context shard.",
+                stage=module.stage,
+            )
     specs = tuple(
         CppKernelTemplateSpec(
             str(value["kernel"]),
             str(value["variant"]),
-            platform or None,
+            "cpu_worker" if worker_execution else (platform or None),
             architecture or None,
         )
         for value in descriptor.get("kernel_template_specs", ())
     )
-    missing = tuple(
-        f"{spec.kernel}/{spec.variant}"
-        for spec in specs
-        if not registry.available(spec)
-    )
+    if worker_execution:
+        resolved_templates = tuple(registry.resolve(spec) for spec in specs)
+        missing = tuple(
+            f"{spec.kernel}/{spec.variant}"
+            for spec, template in zip(specs, resolved_templates, strict=True)
+            if f"kernels/{spec.kernel}/platforms/cpu_worker/" not in template
+        )
+    else:
+        missing = tuple(
+            f"{spec.kernel}/{spec.variant}"
+            for spec in specs
+            if not registry.available(spec)
+        )
     if missing:
+        implementation = "worker template" if worker_execution else "template"
         raise CodegenError(
-            "The C++ backend has no template for kernel(s) "
+            f"The C++ backend has no {implementation} for kernel(s) "
             f"{list(missing)}. Add them under {registry.root}, or compile this "
             "model with the Triton backend.",
             stage=module.stage,
         )
+    if not worker_execution:
+        resolved_templates = tuple(registry.resolve(spec) for spec in specs)
+    attention_diagnostic = None
+    attention_diagnostic_layer = os.environ.get("FLAGMEGA_CPP_CPU_ATTENTION_DIAGNOSTIC_LAYER")
+    if attention_diagnostic_layer is not None:
+        if platform != "cpu" or worker_execution:
+            raise CodegenError(
+                "Attention capture requires the CPU emulated-grid backend.",
+                stage=module.stage,
+            )
+        try:
+            layer = int(attention_diagnostic_layer)
+        except ValueError as error:
+            raise CodegenError("Attention capture layer must be an integer.", stage=module.stage) from error
+        event_name = f"layer_{layer}_decode_layer_call"
+        events = [
+            event for event in descriptor.get("entry_events", ())
+            if event.get("kind") == "function_call" and event.get("call") == event_name
+        ]
+        combines = [
+            call for call in descriptor.get("render_calls", ())
+            if call.get("family") == "paged_attention_combine" and call.get("variant") == "decode"
+        ]
+        after_attention = [
+            call for call in descriptor.get("render_calls", ())
+            if call.get("call") == "decode_layer_after_attention.vectorized.compute"
+            and call.get("family") == "elementwise"
+            and call.get("variant") == "add"
+        ]
+        post_norm = [
+            call for call in descriptor.get("render_calls", ())
+            if call.get("call") == "decode_layer_post_attention_norm.vectorized.compute"
+            and call.get("family") == "norm_apply"
+        ]
+        gate_up = [
+            call for call in descriptor.get("render_calls", ())
+            if call.get("call") == "decode_layer_mlp_gate_up"
+            and call.get("family") == "dense_matmul_glu"
+        ]
+        if (
+            layer < 0 or len(events) != 1 or len(combines) != 1
+            or len(after_attention) != 1 or len(post_norm) != 1 or len(gate_up) != 1
+        ):
+            raise CodegenError(
+                f"Attention capture cannot uniquely bind layer {attention_diagnostic_layer!r}.",
+                stage=module.stage,
+            )
+        outputs = combines[0].get("outputs", ())
+        buffers = outputs[0].get("buffers", ()) if len(outputs) == 1 else ()
+        abi = buffers[0].get("abi", {}) if len(buffers) == 1 else {}
+        shape = abi.get("logical_shape", ())
+        lanes = abi.get("scalar_lane_count")
+        if (
+            abi.get("storage_kind") != "canonical_global"
+            or len(shape) != 3
+            or not isinstance(lanes, int)
+            or any(not isinstance(dimension, int) for dimension in shape)
+        ):
+            raise CodegenError(
+                "Attention capture requires a fixed canonical-global output ABI.",
+                stage=module.stage,
+            )
+        tokens, query_heads, vector_dim = shape
+        if (
+            query_heads != int(combines[0]["num_query_heads"])
+            or vector_dim * lanes != int(combines[0]["head_dim"])
+        ):
+            raise CodegenError(
+                "Attention capture output ABI and call shapes disagree.",
+                stage=module.stage,
+            )
+        capacity = tokens * query_heads * vector_dim * lanes
+        if capacity <= 0:
+            raise CodegenError("Attention capture requires a positive output capacity.", stage=module.stage)
+        gate_outputs = gate_up[0].get("outputs", ())
+        gate_buffers = gate_outputs[0].get("buffers", ()) if len(gate_outputs) == 1 else ()
+        gate_abi = gate_buffers[0].get("abi", {}) if len(gate_buffers) == 1 else {}
+        gate_shape = gate_abi.get("logical_shape", ())
+        gate_lanes = gate_abi.get("scalar_lane_count")
+        if (
+            len(gate_shape) != 2 or not isinstance(gate_lanes, int)
+            or any(not isinstance(dimension, int) for dimension in gate_shape)
+        ):
+            raise CodegenError("MLP capture requires a fixed output ABI.", stage=module.stage)
+        gate_up_capacity = gate_shape[0] * gate_shape[1] * gate_lanes
+        if gate_up_capacity <= 0 or post_norm[0].get("local_capacity") != capacity:
+            raise CodegenError("MLP capture output capacities disagree.", stage=module.stage)
+        attention_diagnostic = {
+            "layer": layer,
+            "event": event_name,
+            "capacity": capacity,
+            "after_attention_call": after_attention[0]["call"],
+            "post_norm_call": post_norm[0]["call"],
+            "gate_up_call": gate_up[0]["call"],
+            "gate_up_capacity": gate_up_capacity,
+        }
     _reject_unsupported_constructs(descriptor, module)
+    weight_quantization = _mark_int8_weights(descriptor, module, worker_execution)
     if descriptor.get("distributed_entry") and tuple(descriptor["grid"][1:]) != (1, 1):
         raise CodegenError("C++ distributed mesh addressing requires a one-dimensional physical launch grid.")
     # Derive the per-call GEMV knobs first: the arena size below reads the
     # weight group stride this fills in.
     _gemv_k_streams(descriptor)
+    if platform == "cpu" and worker_execution:
+        _mark_contiguous_norm_sources(descriptor)
     from flagmega.codegen.cpp.readonly_layout import select_readonly_layouts
     # The flat SME ISA and FIFO count waits are an ivcore11 capability.
     capability = _target_capability(architecture)
@@ -285,11 +477,17 @@ def _describe_cpp_entry(module, descriptor):
     if isinstance(snapshot, Mapping):
         from types import SimpleNamespace
         capability = SimpleNamespace(**snapshot)
-    block_threads = _cpp_block_threads(descriptor, capability)
+    block_threads = (
+        int(capability.warp_size) if worker_execution
+        else _cpp_block_threads(descriptor, capability)
+    )
     warp_size = int(capability.warp_size)
     if platform == "nvidia" and warp_size != 32:
         raise CodegenError("NVIDIA FTT requires the target's physical 32-lane warp contract.")
-    use_sme = CPP_USE_SME and getattr(capability, "supports_flat_sme_count_wait", False)
+    use_sme = (
+        CPP_USE_SME and not worker_execution
+        and getattr(capability, "supports_flat_sme_count_wait", False)
+    )
     if use_sme:
         descriptor.update(block_threads=block_threads, warp_size=warp_size,
                           sme_slots=CPP_SME_SLOTS, sme_pad=CPP_SME_PAD)
@@ -325,8 +523,16 @@ def _describe_cpp_entry(module, descriptor):
         _mark_shared_exit_barriers(descriptor)
     descriptor.update({
         "schema": CPP_PACKAGE_DESCRIPTOR_SCHEMA,
-        "kernel_templates": tuple(registry.resolve(spec) for spec in specs),
-        "entry_template": "entrypoints/call_graph.cpp.jinja",
+        "kernel_templates": resolved_templates,
+        "entry_template": (
+            "entrypoints/cpu_worker_call_graph.cpp.jinja" if worker_execution
+            else "entrypoints/call_graph.cpp.jinja"
+        ),
+        **({
+            "execution_policy": execution_policy,
+            "worker_count": worker_count,
+            "weight_quantization": weight_quantization,
+        } if platform == "cpu" else {}),
         "block_threads": block_threads,
         "tiled_depth": CPP_TILED_DEPTH,
         # Warp geometry is a target property, not an FTT constant: the
@@ -337,7 +543,10 @@ def _describe_cpp_entry(module, descriptor):
         # mis-sizing the buffers.
         "warp_size": warp_size,
         "warps": block_threads // warp_size,
-        "launch_admission": "cuda-occupancy-cooperative/v1" if platform == "nvidia" else "corex-sm-bound/v1",
+        "launch_admission": (
+            "cuda-occupancy-cooperative/v1" if platform == "nvidia"
+            else "cpu-worker/v1" if worker_execution else "corex-sm-bound/v1"
+        ),
         "launch_abi_version": 2 if platform == "nvidia" else 1,
         "launch_scratch": ({
             "kind": "grid-barrier-counters/v1",
@@ -365,6 +574,10 @@ def _describe_cpp_entry(module, descriptor):
         "grid_barrier_counter_slots": _grid_barrier_counter_slots(descriptor),
         "grid_barrier_group_bases": _barrier_group_bases(descriptor),
         "argument_types": _argument_types(descriptor, module),
+        "cpu_diagnostic_pools": (
+            _cpu_diagnostic_pools(descriptor) if platform == "cpu" else {}
+        ),
+        "cpu_attention_diagnostic": attention_diagnostic,
     })
     from flagmega.codegen.triton.gdn_head_gates import validate_call as validate_head_gates
     for call in descriptor.get("render_calls", ()):
@@ -483,6 +696,107 @@ def _affine_source_walk(expression: str, variable: str) -> tuple[int, int] | Non
         return (base, stride) if base >= 0 and base % 8 == 0 and stride > 0 else None
     except (SyntaxError, ValueError, AttributeError):
         return None
+
+
+def _contiguous_source_base(offset, predicate, variable, size):
+    """Prove a reduction reads one contiguous row; return its base expression.
+
+    The source offset must equal `offset(0) + index` at every index of the
+    row. Comparisons in the active predicate that mention the index must hold
+    at every index; the ones that depend only on other loop coordinates stay
+    in the template as a runtime guard. Mixed terms are not provable.
+    """
+    import re
+    if not isinstance(size, int) or not isinstance(offset, str) or not offset or size < 4:
+        return None
+    try:
+        offset_tree = ast.parse(offset.strip(), mode="eval").body
+        predicate_tree = (ast.parse(predicate.strip(), mode="eval").body
+                          if isinstance(predicate, str) and predicate.strip() else ast.Constant(True))
+    except SyntaxError:
+        return None
+
+    def evaluate(node, env):
+        if isinstance(node, ast.Constant) and type(node.value) in (int, bool):
+            return int(node.value)
+        if isinstance(node, ast.Name):
+            return env[node.id]
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            return -evaluate(node.operand, env)
+        if isinstance(node, ast.BinOp):
+            left, right = evaluate(node.left, env), evaluate(node.right, env)
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            if isinstance(node.op, ast.FloorDiv):
+                return left // right
+            if isinstance(node.op, ast.Mod):
+                return left % right
+            if isinstance(node.op, ast.BitAnd):
+                return left and right
+            if isinstance(node.op, ast.BitOr):
+                return left or right
+        if isinstance(node, ast.Compare) and len(node.ops) == 1:
+            left, right = evaluate(node.left, env), evaluate(node.comparators[0], env)
+            if isinstance(node.ops[0], ast.Lt):
+                return left < right
+            if isinstance(node.ops[0], ast.LtE):
+                return left <= right
+            if isinstance(node.ops[0], ast.Gt):
+                return left > right
+            if isinstance(node.ops[0], ast.GtE):
+                return left >= right
+        raise ValueError(type(node))
+
+    class StripOuter(ast.NodeTransformer):
+        def visit_Compare(self, node):
+            names = {child.id for child in ast.walk(node) if isinstance(child, ast.Name)}
+            if variable not in names:
+                return ast.copy_location(ast.Constant(True), node)
+            if names != {variable}:
+                raise ValueError("mixed")
+            return node
+
+    try:
+        guard_tree = StripOuter().visit(ast.parse(predicate.strip(), mode="eval").body
+                                        if isinstance(predicate, str) and predicate.strip() else "True")
+        env = {name: 1 for name in sorted({child.id for tree in (offset_tree, guard_tree)
+                                           for child in ast.walk(tree)
+                                           if isinstance(child, ast.Name) and child.id != variable})}
+        env[variable] = 0
+        origin = evaluate(offset_tree, env)
+        for index in range(size):
+            env[variable] = index
+            if not evaluate(guard_tree, env) or evaluate(offset_tree, env) != origin + index:
+                return None
+    except (ValueError, ZeroDivisionError, KeyError, TypeError):
+        return None
+    return re.sub(r"(?<!\w)" + re.escape(variable) + r"(?!\w)", "0", offset)
+
+
+def _mark_contiguous_norm_sources(descriptor):
+    """Let the row statistic read through a pointer when its row is contiguous."""
+    for call in descriptor.get("render_calls", ()):
+        variable = "norm_reduction_offsets"
+        if (call.get("family") == "norm_stats" and call.get("variant") == "local"
+                and not call.get("use_mean") and "tl.bfloat16" in str(call.get("source", ""))):
+            keys = ("source_offset", "source_active", "reduction_capacity")
+        elif (call.get("family") == "dense_matmul"
+              and call.get("variant") == "packed_k_major_gemv_norm_stats"
+              and "tl.bfloat16" in str(call.get("result", ""))):
+            keys = ("result_offset", "result_active", "local_n_capacity")
+            variable = "dense_local_n_offsets"
+        else:
+            continue
+        offset, predicate, size = (call.get(key) for key in keys)
+        if keys[0] == "result_offset" and call.get("result_writer_active"):
+            predicate = f"(({predicate}) and ({call['result_writer_active']}))"
+        base = _contiguous_source_base(offset, predicate, variable, size)
+        if base is not None:
+            call["cpp_source_base"] = base
 
 
 def _mark_shared_exit_barriers(descriptor):
@@ -983,6 +1297,122 @@ def _grid_total_blocks(descriptor: Mapping[str, object]) -> int:
     return total
 
 
+# (family, variant) pairs whose cpu-worker kernels decode int8 packed weights.
+_INT8_WEIGHT_KERNELS = {
+    ("dense_matmul", "packed_k_major_gemv"),
+    ("dense_matmul", "packed_k_major_gemv_norm_stats"),
+    ("dense_matmul_glu", "packed_k_major_gemv"),
+    ("qkv_parallel_linear", "packed_fused_gemv"),
+}
+_INT8_WEIGHT_FORMALS = {
+    "dense_matmul": (("weight_int8_scale_byte_offset", ("rhs",)),),
+    "dense_matmul_glu": (
+        ("gate_int8_scale_byte_offset", ("gate_weight",)),
+        ("up_int8_scale_byte_offset", ("up_weight",)),
+    ),
+    "qkv_parallel_linear": (("weight_int8_scale_byte_offset", ("weight", "q_weight_qkv_fused")),),
+}
+
+
+def _mark_int8_weights(
+    descriptor: Mapping[str, object], module: IRModule, worker_execution: bool
+) -> str:
+    """Bind each int8 packed weight to the worker kernel that decodes it.
+
+    The kernels keep addressing int8 weights through the BF16
+    ``k_major_n8_k16`` slot expression, so a call only needs to know that its
+    weights are int8 and where the FP32 row scales start: the first byte after
+    the int8 tiles, which is the first half of the buffer. Every packed weight
+    a kernel reads must be decoded by that kernel, so anything the worker
+    templates do not decode raises here instead of reading BF16 out of int8
+    bytes.
+    """
+
+    from flagmega.weight_quantization import int8_weight_buffers
+
+    if not uses_int8_weights(module):
+        return "bf16"
+    if not worker_execution:
+        raise CodegenError(
+            "int8 weights require the cpu-worker/v1 execution policy.", stage=module.stage
+        )
+    plan = verify_buffer_plan(module)
+    decoded: set[str] = set()
+
+    def mark(call: Mapping[str, object], binding: Mapping[str, object], name: str) -> None:
+        abi = binding.get("abi")
+        buffer_id = str(abi.get("buffer", "")) if isinstance(abi, Mapping) else ""
+        buffer = plan.buffer_map.get(buffer_id)
+        if buffer is None:
+            raise CodegenError(
+                f"int8 weight {buffer_id!r} has no physical buffer.", stage=module.stage
+            )
+        if (buffer.storage != "rdata" or abi.get("coordinate_space") != "canonical_global"
+                or abi.get("owner_count", 1) != 1
+                or abi.get("pool_scope_stride_bytes", 0)):
+            raise CodegenError(
+                f"int8 weight {buffer_id!r} must be a replicated canonical-global "
+                "readonly buffer.", stage=module.stage,
+            )
+        call[name] = buffer.nbytes // 2
+        decoded.add(buffer_id)
+
+    for call in descriptor.get("render_calls", ()):
+        family = str(call.get("family"))
+        if (family, str(call.get("variant"))) not in _INT8_WEIGHT_KERNELS:
+            continue
+        local_m = call.get("local_m_capacity", call.get("local_m", 1))
+        if int(local_m or 1) != 1:
+            raise CodegenError(
+                "int8 weights support single-token decode (local_m == 1) only.",
+                stage=module.stage,
+            )
+        # The packed k-major layout always has a 16-element k run; the calls
+        # leave `weight_k_lane` unset and the template macro defaults it.
+        lane = call.get("weight_k_lane", call.get("k_lane", 16))
+        if int(lane or 0) != 16:
+            raise CodegenError(
+                f"int8 packed weights require a 16-element k lane, got {lane!r}.",
+                stage=module.stage,
+            )
+        call["weight_quantization"] = INT8_WEIGHT_QUANTIZATION
+        if family == "qkv_parallel_linear":
+            # The fused bank stacks the outputs as whole n-groups; one scale row
+            # belongs to one logical row of the bank, eight rows per n-group.
+            group_stride = int(call["weight_n_group_stride"])
+            if group_stride % 128:
+                raise CodegenError(
+                    "int8 fused QKV weights require 128-scalar n-groups.",
+                    stage=module.stage,
+                )
+            call["weight_scale_group_rows"] = group_stride // 128 * int(call["n_lane"])
+        for name, formals in _INT8_WEIGHT_FORMALS[family]:
+            bindings = [
+                buffer for group in call.get("inputs", ())
+                for buffer in group.get("buffers", ())
+                if buffer.get("formal") in formals
+            ]
+            if len(bindings) != 1:
+                raise CodegenError(
+                    f"int8 call {call.get('call')!r} binds {len(bindings)} of the weight "
+                    f"formal(s) {formals}; the k_major_n8_k16 layout is required.",
+                    stage=module.stage,
+                )
+            mark(call, bindings[0], name)
+    undecoded = sorted(
+        buffer.id for buffer in int8_weight_buffers(module, plan.buffers)
+        if buffer.id not in decoded
+    )
+    if undecoded:
+        raise CodegenError(
+            f"int8 weight buffer(s) {undecoded} are not consumed by a cpu-worker "
+            "packed kernel; only dense_matmul, dense_matmul_glu and "
+            "qkv_parallel_linear packed GEMV decode int8 weights.",
+            stage=module.stage,
+        )
+    return INT8_WEIGHT_QUANTIZATION
+
+
 def _reject_unsupported_constructs(
     descriptor: Mapping[str, object], module: IRModule
 ) -> None:
@@ -1004,10 +1434,12 @@ def _reject_unsupported_constructs(
     unsupported_encodings = tuple(
         str(call.get("call"))
         for call in descriptor.get("render_calls", ())
-        if ((call.get("family") in {"block_fp8", "matmul_glu", "interleaved_projection"}
-             and call.get("weight_encoding") not in {"IQ4_XS", "Q4_K"})
+        if ((call.get("family") in {"block_fp8", "matmul_glu"}
+             and call.get("weight_encoding") not in {"IQ4_XS", "Q4_K", "Q4_0", "Q4_1", "Q6_K"})
+            or (call.get("family") == "interleaved_projection"
+                and call.get("weight_encoding") not in {"IQ4_XS", "Q4_K"})
             or (call.get("family") == "embedding"
-                and call.get("weight_encoding") not in {None, "IQ4_XS", "Q4_K"}))
+                and call.get("weight_encoding") not in {None, "IQ4_XS", "Q4_K", "Q4_0", "Q4_1", "Q6_K"}))
     )
     if unsupported_encodings:
         raise CodegenError(
