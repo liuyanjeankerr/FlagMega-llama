@@ -5,19 +5,19 @@
 模型：Qwen3-1.7B Q4_0 GGUF（1002.15 MiB）
 执行策略：`cpu-worker/v1`，worker=8，绑核 `0,1,6-11`
 
-本文档取代以下旧文档，旧文档仅作历史证据存档，其中的数值与结论不再代表当前状态：
+本文档是唯一权威文档。下列旧文档已于 2026-11-30 删除，关键史实（优化阶梯、对照口径）已并入本文 §5.4/§5.5，不再单独存档：
 
-- `FLAGMEGA_ARM_CPU_CURRENT_STATUS.md`（阶段 A–C 全记录）
-- `FLAGMEGA_ARM_CPU_INFERENCE.md`（早期方案与证据）
-- `../FlagMega_ARM_CPU_优化汇报_20261129.md`（优化汇报）
+- `FLAGMEGA_ARM_CPU_CURRENT_STATUS.md`（阶段 A–C 全记录，1010 行）
+- `FlagMega_ARM_CPU_优化汇报_20261129.md`（优化汇报）
 
 ## 1. 当前结论
 
 **FlagMega 全链路（GGUF → IR → C++ codegen → 单 DSO Artifact → runtime）在 O6N 上解码吞吐 34.0–34.2 token/s，同窗口实测比 llama.cpp（KleidiAI，同模型同核绑定）快约 8%；Artifact 加载 2.1 秒，与 llama.cpp 持平；每步输出 token 与 PyTorch 参照完全一致。**
 
 - 解码已达到该板流式内存带宽（约 40 GB/s，历史实测）决定的理论上限（约 25–27 ms/token）的 98% 以内；矩阵乘占 kernel 时间约 94%（历史打点）。
+- 从慢 21.6 倍到反超 8% 的完整优化过程见 §5.4；llama.cpp 没有的结构性优化见 §5.5；算子融合细节见 §4.3。
 - 仍明显落后的是**整批 prefill**：llama.cpp pp512 为 225.5 tok/s，FlagMega 为逐 token 路径约 34 tok/s，差约 6.6 倍。
-- 代码当前**没有版本控制**（本地副本与板端靠目录比对确认状态，见 §8），这是当前最大的工程风险。
+- 代码已建立本地 git（初始提交 `5a95dab`，板端验证状态，见 §8）。
 
 ## 2. 硬件与模型事实
 
@@ -111,11 +111,29 @@ prepare / run_into → logits、next_token、paged KV state
 | 5 | 依赖分析消同步 | `codegen/triton/function_schedule.py`（`needs_memory_barrier`/`memory_barriers_for_function`）+ call_graph 模板 `joins` 判断 | 调度器按内存依赖决定 barrier 事件；相邻 kernel 无依赖（query/key/value、q_norm/k_norm、embedding+rotary）之间不渲染 barrier，每层省 3 次 |
 | 6 | rope kernel 无 barrier | rope/rotary 模板 | q 循环前的 barrier 经数据流审查删除 |
 | 7 | norm cascade NEON 归约 | `ftt/include/ftt/primitive_ops.h`（`cpu_cascade_sum_squares(const bfloat16_t*)` 指针重载）+ `renderer.py` `_mark_contiguous_norm_sources` | 逐位复刻 ARM PyTorch 32 路 vector/cascade 归约顺序；渲染器先证明归约源连续才走指针版 |
-| 8 | attention 在线 softmax + score 缓存 | `templates/kernels/paged_attention_partial/_worker.cpp.jinja` | 第一遍把 score 存栈上（alloca）复用，`previous_scale` 仅在 running max 真更新时求 exp；本日实测 w8-attn 与 w8-ropebar 同窗口差 +0.2 tok/s（差异在噪声边缘） |
+| 8 | attention 在线 softmax + score 缓存 | `templates/kernels/paged_attention_partial/_worker.cpp.jinja` | 第一遍把 score 存栈上（alloca）复用，`previous_scale` 仅在 running max 真更新时求 exp；本日实测 w8-attn 与 w8-ropebar 同窗口 A/B 差 +0.12 tok/s（差异在噪声边缘） |
 | 9 | 静态 N 划分 | `templates/entrypoints/_common.cpp.jinja`（`schedule(static)`） | decode 各行耗时相同，静态划分消除动态调度取任务开销 |
 | 10 | Artifact 加载 | `artifacts/module.py`、`runtime/module.py`（`_load_rdata`） | rdata 只读 mmap；分块（8 MiB）SHA-256 多线程校验；实测 1 GiB 加载 2.1 s |
 
 kernel 时间画像（历史打点，w8-cascade3-kt，未复测）：矩阵乘约 27.3 ms/token（占 94%：gate_up 9.98、lm_head 6.73、down 5.26、query 1.77、attn_output 1.71、key 0.95、value 0.92），非矩阵乘约 1.85 ms，host 约 0.26 ms；理论下限 1002 MiB ÷ 40 GB/s ≈ 25 ms。
+
+### 4.3 算子融合（FlagMega 相对 llama.cpp 的结构性优势）
+
+decode 路径每个 token 只运行 5 类融合内核，融合全部由 IR pass 在编译期按数据流合法性分析决定（`passes/pipeline.py` 注册，`passes/tir/` 下逐 pass 分析），不是手写算子拼装：
+
+| 融合内核 | 融进去的算子 | 融合依据 |
+|---|---|---|
+| `gather_reduce_qkv_rope_with_cache/decode` | QKV 投影分片归约 + Q/K 的 RMSNorm apply + RoPE + KV cache 写入 + V 直通 | `fuse_distributed_ops.py`；模板内注释明确融合与数值契约（舍入序列不可合并） |
+| `dense_matmul/packed_k_major_gemv_norm_stats` | gemv（Q4+int8 SDOT）+ 残差加 + 结果写回 + **下一层 RMSNorm 的平方和统计**（epilogue） | `projection_residual_norm.py` 证明投影结果恰好流向一次残差加和一次 RMSNorm 源边才融合 |
+| `dense_matmul_glu/packed_k_major_gemv` | gate gemv + up gemv + SwiGLU：**源向量只读一次**，同一 K 循环同时喂两条权重流 | `fuse_rms_packed_dense_glu.py` |
+| `paged_attention_partial` | Q·K 打分 + 在线 softmax + ·V 累积 + score 栈缓存/`previous_scale` 指数复用 | `_worker.cpp.jinja:126-168` |
+| 激活 int8 量化 | 融在**每个** gemv 内部（q8_0 方案 32 元素块、int32 精确累加），无独立量化 kernel | `quantized_ops.h` `FTT_CPU_INT8_ACTIVATIONS` |
+
+**RMSNorm 完全没有独立内核**（llama.cpp 每层有两个 norm 算子节点）：第 N 层 down-proj gemv 的 epilogue 顺手累计第 N+1 层 norm 的平方和（`packed_k_major_gemv_norm_stats`），`norm_consumer.py` 再把 norm 的 apply 挪进消费方内核（QKV 内核直接读 stats 归一化）。norm 数据流只跨 barrier 传递一个标量，不产生独立 kernel、不重读 hidden 向量。
+
+decode 每步独立存在的内核只剩 3 个：`paged_attention_combine`（多 worker 分片归约，barrier 本质必需）、`greedy_sample`（argmax）、合法性不满足时的 `elementwise/add` 兜底（如残差另有读者）。
+
+融合的剩余空间：① norm_stats epilogue 目前由 thread 0 串行重读结果缓冲做平方和（`cpu_cascade_sum_squares`），可在 gemv 出数时内联累计（本地未验证实验 `cpu_cascade_row_partials` 即此方向）；② `greedy_sample` 读落盘的完整 logits（词表级 round-trip），argmax 可并入 lm_head gemv epilogue；③ 单分片时可跳过 combine。三项均为 µs~百 µs 级，毫秒级空间在整批 prefill 的行向融合（见 §6.1）。
 
 ## 5. 实测数据（2026-11-30，安静板，governor=ondemand，`taskset 0,1,6-11`）
 
@@ -140,7 +158,7 @@ kernel 时间画像（历史打点，w8-cascade3-kt，未复测）：矩阵乘�
 | 整批 prefill（pp512） | 225.51 ± 1.54 tok/s | ~34 tok/s（逐 token） | 慢约 6.6 倍 |
 | 加载 | ~2 s | 2.1 s | 持平 |
 
-decode 的 8% 优势来源：内核能力两边拉平后（NEON 拆包/int8 量化/SDOT 双方都有），剩余差距在固定开销——整图编译的算子融合（QKV+RoPE+cache 合一、norm 统计融进矩阵乘尾部）、基于全图依赖分析的跨算子同步消除、全模型单 DSO + 常驻线程组。此结论符合同窗口正反序证据标准。
+decode 的 8% 优势来源：内核能力两边拉平后（NEON 拆包/int8 量化/SDOT 双方都有），剩余差距在固定开销——整图编译的算子融合（§4.3）、基于全图依赖分析的跨算子同步消除、全模型单 DSO + 常驻线程组（§5.5）。此结论符合同窗口正反序证据标准；从 21.6 倍差距走到这一步的过程见 §5.4。
 
 ### 5.3 数值正确性（本日现场复验）
 
@@ -153,6 +171,37 @@ worst relative logits difference = 0.02738405850524969
 ```
 
 单元测试最近一次记录（2026-11-30 快照）：66 passed / 22 skipped；本日未复跑。
+
+### 5.4 从慢 21.6 倍到反超 8% 的完整过程
+
+**起点（2026-11-27，BF16 线 opt-v1）**：常驻 worker 团队把 decode 从 6015.8 ms/token 降到 689.6 ms/token（1.45 tok/s，同窗口快 8.72 倍），但对同板 llama.cpp Q4_0（31.30 tok/s）仍慢 21.6 倍。差距分解：约 3 倍来自权重体积（BF16 vs Q4_0），其余 6-7 倍来自带宽利用与 kernel 路径（llama.cpp 走 KleidiAI int8 matmul，FlagMega 通用构建是 BF16 标量路径）。
+
+**转折（2026-11-27~28，Q4_0 原生线）**：rdata 直接使用 GGUF 量化字节（1002 MiB）+ SDOT 量化点积后起点即 ~32.6 tok/s（30.68 ms/token）——追平 llama.cpp。此后为纯调度开销优化，每步均以"逐 token 与 Torch 参照一致（worst relative logits 0.02738405850524969，逐位相同）+ 单测 66 passed / 22 skipped + 三轮交替基准（worker=8，taskset `0,1,6-11`）"为门槛：
+
+| 版本 | decode 吞吐 | 改动 |
+|---|---:|---|
+| SDOT 量化点积后（起点） | ~32.6 tok/s | 量化直读 + 内联汇编 SDOT + 动态 int8 激活 |
+| w8-teambar | 33.97 tok/s | libomp `#pragma omp barrier` → sense-reversing 原子 `team_barrier()` |
+| w8-cascade3 | 34.16 tok/s | norm 统计 cascade NEON 向量化（指针重载逐位复刻 32 路归约） |
+| w8-groupbar | 34.40 tok/s | 依赖分析证明无依赖的相邻 kernel 间不再渲染 barrier，每层省 3 个 |
+| w8-ropebar | 34.46 tok/s | 删除 rope kernel 内部无数据依赖的 barrier |
+| **w8-attn（现行基线）** | 34.0–34.2 tok/s | attention score 栈缓存 + `previous_scale` 指数复用（11-30 补验，同窗口 A/B +0.12 tok/s） |
+
+**终局**（§5.2）：同窗口正反序两轮，FlagMega 34.0–34.2 vs llama-bench 31.29–31.76 tok/s，反超约 8%。矩阵乘占 94% 且距 40 GB/s 带宽上限的理论下限（25 ms/token）约 2% 以内——反超来自把非矩阵乘开销和同步开销压到 1.85 + 0.26 ms/token。
+
+已评估并放弃：`OMP_PROC_BIND=spread` 绑核（libgomp place 解析异常致 barrier 自旋死锁）、PGO 插桩重编译（34.48 vs 34.47 tok/s，无差异）、矩阵乘再向量化、lm_head 预取、Q6_K 变体、norm/残差再融合（cascade 串行决定 barrier 不可省）。
+
+### 5.5 llama.cpp 没有的优化（结构性差异）
+
+1. **全图 IR 编译 → 单 DSO Artifact**：模型专用代码 AOT 编译（GGUF → importer → IR → pass 流水线 → C++），rdata/内核/清单封进一个 DSO，加载即 mmap + 分块 SHA-256 校验。llama.cpp 是通用 ggml 图解释执行 + 通用 kernel 库。
+2. **全图依赖分析的同步消除**（§4.2#5）：调度器逐对分析内存依赖，证明无依赖即删 barrier。llama.cpp 的图节点间是固定串行同步，无法按数据流裁剪。
+3. **深度算子融合**（§4.3）：RMSNorm 无独立内核、norm 统计进 gemv epilogue、QKV+RoPE+cache 合一。llama.cpp 每层有独立的 norm/rope/add 节点。
+4. **自研 sense-reversing barrier**（§4.2#4）：约 0.9 µs/次 vs libomp 约 1.5 µs，且行为可由模板控制（删/加/合并），libomp barrier 不可裁剪。
+5. **运行时可调 worker 数**：`flagmega_set_worker_count()` 不需重编译/重启进程，在 1..编译上限内切换并返回错误码。
+6. **严格数值契约**：`-ffp-contract=off` 固定、Artifact manifest 记录编译器家族（不符即拒载）、每步优化以"与 Torch 参照逐位一致"为回归门槛——优化阶梯全程 worst relative logits 保持 0.02738405850524969 不变。
+7. **kernel 级 trace 打点**：`-kt` 构建变体输出每 kernel 耗时画像（§4.2 末尾数据来源）。
+
+两边能力相同、不构成差异的项：NEON 4-bit 拆包、int8 激活量化方案、SDOT、在线 softmax attention——内核能力拉平后剩余的 8% 全部来自上述结构性差异（§5.2 结论）。
 
 ## 6. 已知问题与剩余工作
 
