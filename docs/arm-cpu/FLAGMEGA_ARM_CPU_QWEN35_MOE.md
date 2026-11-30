@@ -12,7 +12,7 @@
 **FlagMega 全链路已扩展到 MoE + GDN 混合架构并闭环：GGUF → IR（新融合算子）→ C++ codegen → 单 DSO Artifact（rdata 19 GiB）→ runtime，生成质量门禁通过；routed_experts 内核静态化 + Phase D slot 并行后，同窗口暖跑 10.49–10.87 tok/s（~93–95 ms/token），对同 session 基线 8.18 tok/s 提速 28%（对历史最佳 9.42 提速 ~14%）；routed_experts 53.8 → 41.1 ms/token（-29%），缺口仍在该内核。后续 Phase D 全队按专家轮转协同流实测**对 D_down 无改善**（21.8 → 21.5 ms/token，2.4 GB/s 不变）——瓶颈不是流形状而是每行 dot 走 fp32 激活路径的开销（§5.2b），下一轮候选改为每 slot 量化一次激活走 int8 SDOT（预期 routed_experts 41 → ~27 ms/token）。**
 
 - 正确性口径（计划批准的决策）：35B 无 BF16 参照（板 30 GiB / Mac 16 GB 均放不下 ~70 GB BF16），以量化 checkpoint 为唯一 ground truth，生成质量 + 参照链路逐 token 对拍为门禁。
-- llama.cpp 对照不可得：cix 1.2.4 只支持 qwen3/qwen3moe，不支持 `qwen3_5_moe` 架构。本线无外部 A/B 基线，性能锚为 40 GB/s 流式带宽折算的理论下限（基线文档 §3.3）。
+- llama.cpp 基线已建立（§5.4）：板上最新版（aa631e0，含 `qwen35moe.cpp`）tg20 **14.36 ± 0.02 t/s**（8 线程同核同 GGUF）——我们当前 10.49–10.87 t/s **落后 ~31–37%**，该数字取代理论锚（24–30 tok/s）成为实际追赶目标；预装 cix 版（bld 5929）不支持 `qwen3_5_moe` 不可用。
 - 环境退化已定论（§5.3）：多个 19 GiB artifact 的 rdata 超出内存，切换 artifact 触发页缓存互逐，冷 artifact 的 decode 直接从盘补页（major fault ~19 万次/轮，吞吐 3.8–3.9 tok/s）；退出互踩（预热后）仍受 kswapd 持续回收压制（每轮扫描 2–3M 页），同 session 基线只能跑到 8.18。
 
 ## 2. 模型与检查点事实
@@ -204,13 +204,27 @@ routed_experts 11 处调用合计 986 ms（41.1 ms/token，旧基线 53.8 → **
 
 纪律更新：性能对比仍须同窗口交替 A/B，且**每轮必须同步采集 `pgmajfault` 增量**（`grep '^pgmajfault' /proc/vmstat`）；冷轮数据可用于解释退化机制，但不得进入吞吐对比；严格对照须背靠背预热后各测两轮。
 
+### 5.4 llama.cpp 基线（2026-11-30 晚，同板同核同 GGUF，首个外部基线）
+
+板上最新版 llama.cpp（源码 `~/llama.cpp-src`，commit aa631e0 2026-11-30，`cmake -DCMAKE_BUILD_TYPE=Release` 默认配置；预装 cix 版 bld 5929 不支持 `qwen3_5_moe`，该源码版含 `src/models/qwen35moe.cpp` 可直接加载本 GGUF）：
+
+| 测试 | 结果 | 口径 |
+|---|---|---|
+| **tg20（token 生成）** | **14.36 ± 0.02 t/s**（69.6 ms/token） | 8 线程，`taskset 0,1,6-11`，2 遍 |
+| pp128（批量 prefill） | 30.67 ± 0.90 t/s | 同上；我们无批量 prefill 对应物，口径不可直接比 |
+
+- **对照 FlagMega static 暖跑 10.49–10.87 t/s（92–95 ms/token）：llama.cpp 快 ~31–37%。** 该基线同时证明这块板 Q4_0 MoE decode 的可达水平至少 14.4 t/s，取代"理论锚 24–30 tok/s"成为实际追赶目标；差距方向与 §5.2b 定位一致（routed_experts 每行 dot 路径 + GDN/lm_head 未达其效率）。
+- llama-bench 数字可信的机制：tg20 之前先跑 pp128（128 token 的单次 forward 触达全部专家页，等于把 19.4 GiB 全量拉进页缓存），随后两遍 tg 同进程紧接完成——躲开了 §5.3 的互逐窗口；±0.02 的方差佐证两遍都是暖跑。
+- llama-cli 单进程跑在当前互逐窗口不可用：每轮启动即 +70–78 万 major fault（~3 GB 从盘补页），实测 Generation 3.3 t/s（T2 轮）——llama.cpp 单跑速率一律以 llama-bench 为准。
+- 口径差备注：llama-cli 默认套 chat template（输出带 `[Start thinking]` 思考链），我们走 raw completion，生成文本不可逐 token 对拍；速率对照不受影响。
+- 复现：`taskset -c 0,1,6-11 ~/llama.cpp-src/build/bin/llama-bench -m $GGUF -p 0,128 -n 20 -t 8 -r 2`
+
 ## 6. 已知问题与剩余工作
 
 1. **routed_experts 带宽利用率**（41.1 ms/token 中预计 ~30 ms 可回收）：dynamic 调度锁争用嫌疑**已排除**（静态化 + slot 并行后 +28%）；**流形状假设已证伪**（全队按专家轮转协同流对 D_down 零改善，§5.2b）——瓶颈定位为每行 dot 的 fp32 激活路径开销。下一轮候选按优先级：(a) Phase D 每 slot 对激活 `prepare` 一次 + prepared dot 走 int8 SDOT（镜像 C，预期 routed_experts 41 → ~27 ms/token）；(b) GDN recurrent / lm_head；(c) rdata 专家交错布局（违反基线文档 §2.2"不解量化、不重排"，仅作后备）。
-2. **llama.cpp 基线缺失**：cix 1.2.4 不支持 `qwen3_5_moe`；新版源码已克隆未编译（8 核 A720 约 30 分钟）。编译 + 实测后补同板对照数据。
-3. ~~环境退化定论~~：已定论为多 artifact 页缓存互逐（§5.3），A/B 纪律已加入 pgmajfault 采集。
+2. **llama.cpp 基线已建立**（§5.4）：llama.cpp tg20 **14.36 t/s** vs 我们 10.49–10.87 → **落后 ~31–37%**；实际追赶目标从理论锚改为 14.4 t/s（69.6 ms/token）。下一轮候选按优先级：(a) Phase D 每 slot 对激活 `prepare` 一次 + prepared dot 走 int8 SDOT（镜像 C，预期 routed_experts 41 → ~27 ms/token）；(b) GDN recurrent / lm_head；(c) rdata 专家交错布局（违反基线文档 §2.2"不解量化、不重排"，仅作后备）。
 3. **GDN recurrent（14.7 ms/token）与 lm_head（11.3 ms/token）**：下一批优化目标，均未动过。
-4. ~~环境退化定论~~：已定论为多 artifact 页缓存互逐（§5.3），A/B 纪律已加入 pgmajfault 采集。
+4. ~~环境退化定论~~：已定论为多 artifact 页缓存互逐（§5.3），A/B 纪律已加入 pgmajfault 采集；影响已波及 llama.cpp 单进程跑（§5.4）。
 5. **prefill 口径**：同基线文档 §6.1（逐 token 重读权重，无批量行向融合）。
 6. **本地 Mac 测试环境**：`PYTHONPATH=fmstub` + `FLAGMEGA_TRITON_DIR` 可跑 `test_native_quantized_kernels.py`，但该文件全量跑在 `test_native_decoders_match_gguf_reference_layout` 处 abort（HEAD 版本同样崩，跨用例交互，与 35B 线改动无关）；板上同文件 43 通过 + 3 个 int8 用例编译失败（测试命令缺 dotprod `-march` 标志，既有问题）。
 7. **git**：35B 线全部改动（`checkpoint.py`、`importer/qwen3_5_moe/gguf.py`、`ir/ops/nn/quantized_moe_decode.py`、quantized_moe_decode/GDN 等模板、站点画像/分相基础设施、`q4real.py`、本文档）+ 1.7B 配套改动（cascade 行并行、packed k-major GEMV、int8 激活、Q5_0/Q8_0 编码表）已随本次提交入库（`scratch_qtest/` 除外）。
@@ -253,6 +267,10 @@ for round in a3b-prof:A1 a3b-static:B1 a3b-static:B2 a3b-prof:A2; do
 done
 # 提取分相汇总（各 [ftt-phase] 行为 24 launch 累计，逐相求和 / 24 = ms/token）
 grep '\[ftt-phase\]' /tmp/ab-B2.log | grep routed_experts
+
+# llama.cpp 基线（§5.4；单跑 llama-cli 在互逐窗口下不可用，速率一律以 llama-bench 为准）
+taskset -c 0,1,6-11 ~/llama.cpp-src/build/bin/llama-bench -m $GGUF -p 0,128 -n 20 -t 8 -r 2
+
 # 本地单测（Mac；fmstub 是仓库根的纯 Python triton 桩，见其 __init__.py 文档字符串）
 # FLAGMEGA_TRITON_DIR=$PWD/python/triton PYTHONPATH=$PWD/fmstub \
 #   python3 -m pytest python/test/flagmega/codegen/cpp/test_native_quantized_kernels.py -k moe_gemv
@@ -273,4 +291,5 @@ grep '\[ftt-phase\]' /tmp/ab-B2.log | grep routed_experts
   - `w35b-a3b-costream`：Phase D 改全队按专家轮转协同流（§5.2b）——实测对 D_down 无改善（21.8 → 21.5 ms/token），与 static 等同；该形态已保留为模板当前形态（代码更简单，且下轮 prepare-once 优化与形态无关）。
 - **模板形态备注**：仓库/板端 `gemv.cpp.jinja` 当前为协同流形态；`w35b-a3b-static` artifact 由旧形态（slot 并行）构建，两 artifact 可复现 §5.2b 对照。
 - **检查点**：GGUF `/home/radxa/models/qwen35-35b-a3b-gguf/Qwen3.5-35B-A3B-Q4_0.gguf`（20,836,243,264 字节）；tokenizer `/home/radxa/models/qwen35-35b-a3b`。
+- **llama.cpp 基线构建**：源码 `/home/radxa/llama.cpp-src`（commit aa631e0，2026-11-30），`build/`（Release，gcc 12.2，默认配置含 dotprod 探测）；二进制 `build/bin/{llama-cli,llama-bench}`；预装 `/usr/share/cix/bin/llama-cli`（bld 5929）不支持 `qwen3_5_moe`。
 - **执行策略**：`cpu-worker/v1`，worker=8；编译 flags 同基线文档 §4.1（`-march=armv8-a -fopenmp -ffp-contract=off -DFTT_CPU_NO_SVE_DOT -DFTT_CPU_INT8_ACTIVATIONS`）。
