@@ -2,9 +2,24 @@
 {# The generic form splits the core and norm phases with a grid barrier; the
    worker team is the whole "grid", so one function with a team rendezvous
    between the phases carries the same ordering: every complete core
-   coordinate is published before any owner reads its head. #}
+   coordinate is published before any owner reads its head.
+
+   The per-element inner loops run as NEON lanes through `ftt/gdn_ops.h`.
+   Board microbenchmarks (2026-11-30, 4096 values/layer/worker, artifact
+   flags) measured the old scalar form at ~8.7 ms/token-equivalent: each of
+   the three `FTT_NO_UNROLL` loops serialised one load-to-FMA chain, and the
+   qk norms were recomputed for every value element. The rewrite hoists the
+   norm work into the head-gate block (one pass per head switch instead of
+   per element), folds the recall and update passes into four-lane partial
+   sums, and caches the norm-phase inverse RMS per head. Lane math is
+   bitwise-identical to the scalar reference (RNE bf16 narrowing, separate
+   rounding); the declared deltas are the summation order and the
+   division-to-reciprocal scaling of qk, covered by the bf16 state stores. #}
+#include <chrono>
 #include <cmath>
+#include <ftt/gdn_ops.h>
 #include <ftt/quantized_ops.h>
+#include <ftt/phase_profile.h>
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 {% if render_calls is defined %}
 {% for call in render_calls %}
@@ -23,6 +38,41 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     ftt::dim_t cached_head = -1;
     float beta = 0.0f;
     float decay = 0.0f;
+    float query_norm_inv = 0.0f;
+    float key_norm_inv = 0.0f;
+    ftt::dim_t cached_norm_head = -1;
+    float cached_inverse_rms = 0.0f;
+
+    // Phase wall-clock attribution: worker 0 accumulates wall seconds between
+    // the marks (the first follows the core/norm rendezvous), so every bucket
+    // includes the wait its workers spent reaching that point.  Gated by the
+    // same FTT_CPU_SITE_PROFILE flag as the site profile; the entrypoint's
+    // dump prints one [ftt-phase] line per registered symbol.
+    static const char *const ftt_phase_names[] = {"gdn_core", "gdn_norm"};
+    static double ftt_phase_seconds[2] = {};
+    static const bool ftt_phase_registered = [] {
+        static ftt::phase_profile::Series ftt_phase_series;
+        ftt_phase_series.symbol = "{{ call.symbol }}";
+        ftt_phase_series.phase_names = ftt_phase_names;
+        ftt_phase_series.seconds = ftt_phase_seconds;
+        ftt_phase_series.phase_count = 2;
+        ftt::phase_profile::register_series(&ftt_phase_series);
+        return true;
+    }();
+    (void)ftt_phase_registered;
+    const bool ftt_phase_on = ftt_thread == 0 && ftt::phase_profile::enabled();
+    std::chrono::steady_clock::time_point ftt_phase_last;
+    if (ftt_phase_on) {
+        ftt_phase_last = std::chrono::steady_clock::now();
+    }
+#define FTT_GDN_PHASE_MARK(index)                                                                      \
+    if (ftt_phase_on) {                                                                                \
+        const std::chrono::steady_clock::time_point ftt_phase_now = std::chrono::steady_clock::now();  \
+        ftt_phase_seconds[index] +=                                                                    \
+            std::chrono::duration<double>(ftt_phase_now - ftt_phase_last).count();                     \
+        ftt_phase_last = ftt_phase_now;                                                                \
+    }
+
 {{ entry.strided_loop("local_values", call.local_capacity) }} {
         if (!(local_values < ({{ call.active_values | cppexpr }})) || !({{ call.writer_active | cppexpr }})) continue;
         const ftt::dim_t global_value = {{ call.global_value | cppexpr }};
@@ -36,10 +86,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                 + value_head * {{ (call.projection_dim // 256) * (136 if encoding == "IQ4_XS" else 144) }}LL;
             float {{ weight }}_projection = ftt::quantized::dot<ftt::quantized::encoding::{{ "iq4_xs" if encoding == "IQ4_XS" else "q4_k" }}>(ftt_gdn_projection_input, {{ weight }}_row, {{ call.projection_dim }}LL);
 {% else %}
-            float {{ weight }}_projection = 0.0f;
-            FTT_NO_UNROLL
-            for (ftt::dim_t k = 0; k < {{ call.projection_dim }}LL; ++k)
-                {{ weight }}_projection += ftt::to_float(ftt_gdn_{{ weight }}_weight[value_head * {{ call.projection_dim }}LL + k]) * ftt::to_float(ftt_gdn_projection_input[k]);
+            float {{ weight }}_projection = ftt::gdn::dot(ftt_gdn_{{ weight }}_weight + value_head * {{ call.projection_dim }}LL, ftt_gdn_projection_input, {{ call.projection_dim }}LL);
 {% endif %}
             {{ weight }}_projection = ftt::to_float(ftt::to_bfloat16({{ weight }}_projection));
 {% endfor %}
@@ -55,60 +102,43 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             const float softplus = decay_input > 20.0f ? decay_input : ftt::log(1.0f + ftt::exp(decay_input));
             decay = ftt::exp(-ftt::exp(ftt::to_float(ftt_gdn_a_log[value_head])) * softplus);
 {% endif %}
+            // Both qk norms belong to the key head, so the head-gate block is
+            // the hoist point: the old form recomputed them per value element
+            // (256x redundant). The reciprocal form feeds the lane helpers.
+            const ftt::dim_t norm_base = key_head * {{ call.key_dim }}LL;
+            const float query_square_sum = ftt::gdn::sum_squares(ftt_gdn_qkv + norm_base, {{ call.key_dim }}LL);
+            const float key_square_sum = ftt::gdn::sum_squares(ftt_gdn_qkv + {{ call.key_heads * call.key_dim }}LL + norm_base, {{ call.key_dim }}LL);
+{% if call.qk_norm_add %}
+            const float query_norm = sqrtf(query_square_sum + {{ call.qk_norm_epsilon | cppfloat }});
+            const float key_norm = sqrtf(key_square_sum + {{ call.qk_norm_epsilon | cppfloat }});
+{% else %}
+            const float query_norm = ftt::max(sqrtf(query_square_sum), {{ call.qk_norm_epsilon | cppfloat }});
+            const float key_norm = ftt::max(sqrtf(key_square_sum), {{ call.qk_norm_epsilon | cppfloat }});
+{% endif %}
+            query_norm_inv = 1.0f / query_norm;
+            key_norm_inv = 1.0f / key_norm;
             cached_head = value_head;
         }
         const ftt::dim_t query_base = key_head * {{ call.key_dim }}LL;
         const ftt::dim_t key_base = {{ call.key_heads * call.key_dim }}LL + query_base;
-        float query_square_sum = 0.0f;
-        float key_square_sum = 0.0f;
-        FTT_NO_UNROLL
-        for (ftt::dim_t k = 0; k < {{ call.key_dim }}LL; ++k) {
-            const float query = ftt::to_float(ftt_gdn_qkv[query_base + k]);
-            const float key = ftt::to_float(ftt_gdn_qkv[key_base + k]);
-            query_square_sum += query * query;
-            key_square_sum += key * key;
-        }
-{% if call.qk_norm_add %}
-        const float query_norm = sqrtf(query_square_sum + {{ call.qk_norm_epsilon | cppfloat }});
-        const float key_norm = sqrtf(key_square_sum + {{ call.qk_norm_epsilon | cppfloat }});
-{% else %}
-        const float query_norm = ftt::max(sqrtf(query_square_sum), {{ call.qk_norm_epsilon | cppfloat }});
-        const float key_norm = ftt::max(sqrtf(key_square_sum), {{ call.qk_norm_epsilon | cppfloat }});
-{% endif %}
         // Canonical packed state [head,value,key/4,4] is a contiguous key
         // row. The input pointer already selects the state layer.
         const ftt::dim_t state_base = global_value * {{ call.key_dim }}LL;
-        float recalled = 0.0f;
-        FTT_NO_UNROLL
-        for (ftt::dim_t k = 0; k < {{ call.key_dim }}LL; ++k) {
-            float key = ftt::to_float(ftt_gdn_qkv[key_base + k]) / key_norm;
-{% if call.round_normalized_qk %}
-            key = ftt::to_float(ftt::to_bfloat16(key));
-{% endif %}
-            recalled += (ftt::to_float(ftt_gdn_state[state_base + k]) * decay) * key;
-        }
+        const float recalled = ftt::gdn::recalled_dot<{{ "true" if call.round_normalized_qk else "false" }}>(
+            ftt_gdn_state + state_base, ftt_gdn_qkv + key_base, {{ call.key_dim }}LL, decay, key_norm_inv);
         const float target = ftt::to_float(ftt_gdn_qkv[{{ 2 * call.key_heads * call.key_dim }}LL + global_value]);
         const float delta = (target - recalled) * beta;
-        float core = 0.0f;
-        FTT_NO_UNROLL
-        for (ftt::dim_t k = 0; k < {{ call.key_dim }}LL; ++k) {
-            float key = ftt::to_float(ftt_gdn_qkv[key_base + k]) / key_norm;
-            float query = ftt::to_float(ftt_gdn_qkv[query_base + k]) / query_norm;
-{% if call.round_normalized_qk %}
-            key = ftt::to_float(ftt::to_bfloat16(key));
-            query = ftt::to_float(ftt::to_bfloat16(query));
-{% endif %}
-            query *= {{ call.query_scale | cppfloat }};
-            const float updated = ftt::to_float(ftt_gdn_state[state_base + k]) * decay + key * delta;
-            ftt_gdn_state[state_base + k] = ftt::store_as(ftt_gdn_state, updated);
-            core += updated * query;
-        }
+        float core = ftt::gdn::update_core<{{ "true" if call.round_normalized_qk else "false" }}, {{ "true" if call.round_normalized_qk else "false" }}>(
+            ftt_gdn_state + state_base, ftt_gdn_qkv + key_base, ftt_gdn_qkv + query_base, {{ call.key_dim }}LL,
+            decay, key_norm_inv, delta, query_norm_inv, {{ call.query_scale | cppfloat }});
 {% if call.round_core %}
         core = ftt::to_float(ftt::to_bfloat16(core));
 {% endif %}
         ftt_gdn_scratch[global_value] = ftt::store_as(ftt_gdn_scratch, core);
     }
 {{ entry.team_barrier() }}
+    FTT_GDN_PHASE_MARK(0)
+
     auto *const ftt_gdn_z = {{ call.z | cppexpr }};
     auto *const ftt_gdn_norm_weight = {{ call.norm_weight | cppexpr }};
     auto *const ftt_gdn_result = {{ call.result | cppexpr }};
@@ -116,23 +146,25 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         if (!(local_values < ({{ call.active_values | cppexpr }})) || !({{ call.writer_active | cppexpr }})) continue;
         const ftt::dim_t global_value = {{ call.global_value | cppexpr }};
         const ftt::dim_t head = global_value / {{ call.value_dim }}LL;
-        float square_sum = 0.0f;
-        FTT_NO_UNROLL
-        for (ftt::dim_t v = 0; v < {{ call.value_dim }}LL; ++v) {
-            const float value = ftt::to_float(ftt_gdn_scratch[head * {{ call.value_dim }}LL + v]);
-            square_sum += value * value;
+        if (head != cached_norm_head) {
+            // Every value element of one head shares the inverse RMS; the old
+            // form recomputed the 128-wide square sum per element.
+            const float square_sum = ftt::gdn::sum_squares(ftt_gdn_scratch + head * {{ call.value_dim }}LL, {{ call.value_dim }}LL);
+            cached_inverse_rms = ftt::rsqrt(square_sum / {{ call.value_dim }}.0f + {{ call.epsilon | cppfloat }});
+            cached_norm_head = head;
         }
-        const float inverse_rms = ftt::rsqrt(square_sum / {{ call.value_dim }}.0f + {{ call.epsilon | cppfloat }});
         const float gate = ftt::to_float(ftt_gdn_z[{{ call.z_offset | cppexpr }}]);
 {% if call.accurate_norm_silu %}
         const float activation = gate / (1.0f + expf(-gate));
 {% else %}
         const float activation = ftt::silu(gate);
 {% endif %}
-        const float output = ((ftt::to_float(ftt_gdn_scratch[global_value]) * inverse_rms)
+        const float output = ((ftt::to_float(ftt_gdn_scratch[global_value]) * cached_inverse_rms)
             * ftt::to_float(ftt_gdn_norm_weight[global_value % {{ call.value_dim }}LL])) * activation;
         ftt_gdn_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_gdn_result, output);
     }
+    FTT_GDN_PHASE_MARK(1)
+#undef FTT_GDN_PHASE_MARK
 }
 {% endif %}
 {% endfor %}

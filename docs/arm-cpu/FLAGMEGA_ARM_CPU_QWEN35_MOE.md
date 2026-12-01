@@ -9,10 +9,10 @@
 
 ## 1. 当前结论
 
-**FlagMega 全链路已扩展到 MoE + GDN 混合架构并闭环：GGUF → IR（新融合算子）→ C++ codegen → 单 DSO Artifact（rdata 19 GiB）→ runtime，生成质量门禁通过。多行交错内核（§5.5.1）落地后同窗口暖跑 **12.83 tok/s（~78 ms/token）**，对同 session 基线 10.49–10.87 提速 **+20%**；routed_experts 41.1 → 27.75 ms/token（**-32%**，D 相 -60%）。带宽诊断显示 routed C/D 与 lm_head 已贴 DRAM 墙（§5.5.1），dense 逐行内核的 dot_rows 推广实测无收益已回退（§5.5.2）；对 llama.cpp 差距收窄到 ~10.7%，下一轮主攻 GDN recurrent（16.01 ms/token，compute-bound，2× 空间）。**
+**FlagMega 全链路已扩展到 MoE + GDN 混合架构并闭环：GGUF → IR（新融合算子）→ C++ codegen → 单 DSO Artifact（rdata 19 GiB）→ runtime，生成质量门禁通过。两大内核专项落地：多行交错内核（§5.5.1，routed_experts 41.1 → 27.75 ms/token，-32%）+ GDN recurrent NEON 全量重写（§5.6，16.01 → 5.26 ms/token，3.0×，token 流与旧 artifact 完全一致），整链当前最优 **13.98 ± 0.13 tok/s**（对 static 基线 10.49–10.87 提速 ~+29%）。带宽诊断显示 routed C/D 与 lm_head 已贴 DRAM 墙（§5.5.1），dense 逐行内核的 dot_rows 推广实测无收益已回退（§5.5.2）；对 llama.cpp 14.36 差距收窄到 ~2.9%（追赶历程 31–37% → 10.7% → 2.9%），剩余主攻 lm_head 与 GDN in_proj。**
 
 - 正确性口径（计划批准的决策）：35B 无 BF16 参照（板 30 GiB / Mac 16 GB 均放不下 ~70 GB BF16），以量化 checkpoint 为唯一 ground truth，生成质量 + 参照链路逐 token 对拍为门禁。
-- llama.cpp 基线已建立（§5.4）：板上最新版（aa631e0，含 `qwen35moe.cpp`）tg20 **14.36 ± 0.02 t/s**（8 线程同核同 GGUF）——我们当前 12.83 t/s **落后 ~10.7%**（多行内核前为 ~31–37%），该数字是实际追赶目标；预装 cix 版（bld 5929）不支持 `qwen3_5_moe` 不可用。
+- llama.cpp 基线已建立（§5.4）：板上最新版（aa631e0，含 `qwen35moe.cpp`）tg20 **14.36 ± 0.02 t/s**（8 线程同核同 GGUF）——我们当前 13.98 t/s **落后 ~2.9%**（追赶历程：~31–37% → 多行内核后 ~10.7% → GDN 重写后 ~2.9%），该数字是实际追赶目标；预装 cix 版（bld 5929）不支持 `qwen3_5_moe` 不可用。
 - 环境退化已定论（§5.3）：多个 19 GiB artifact 的 rdata 超出内存，切换 artifact 触发页缓存互逐，冷 artifact 的 decode 直接从盘补页（major fault ~19 万次/轮，吞吐 3.8–3.9 tok/s）；退出互踩（预热后）仍受 kswapd 持续回收压制。所有 A/B 必须同窗口交替且逐轮采集 `pgmajfault`，冷轮数据一律作废（§5.5.2 的对照轮亦受此干扰，已用 fault 分层过滤）。
 
 ## 2. 模型与检查点事实
@@ -265,10 +265,30 @@ routed_experts 11 处调用合计 986 ms（41.1 ms/token，旧基线 53.8 → **
 
 回退范围：两个模板（block_fp8 / matmul_glu）、renderer `row_groups` 字段、测试字段全部恢复 HEAD；`quantized_ops.h` 的 `dot_rows` 保留（MoE 在用）。板端已同步回退；`w35b-a3b-rows2` artifact 保留在板上但作废。
 
+### 5.6 GDN recurrent 全量重写（NEON 内核）：16.01 → 5.3 ms/token（3.0×），整链 13.98 t/s（2026-12-01）
+
+改动（`ftt/include/ftt/gdn_ops.h` 新建 + `gdn_recurrent/platforms/cpu_worker/persistent.cpp.jinja` 全量重写 + 测试）：
+
+- **瓶颈诊断**（重写前板上微基准 + 代码走读，三重证据）：(a) core 相三段循环在 `-ffp-contract=off` + `NO_UNROLL` 下是标量延迟链（load→依赖→FMA 串行），微基准实测标量 8.68 vs NEON 原语 2.11 ms/token（全家桶：widen/RNE 窄化/sum_squares/dot/update）；(b) q/k RMSNorm 每个 value 元素重算全头平方和（32 value_heads × 128 = 4096 元素 × 256× 冗余）；(c) norm 相每个输出元素再读全头 128 求 square_sum（128× 冗余）。
+- **`gdn_ops.h`**：`ftt::gdn` 命名空间，NEON 原语 `widen4`（bf16 `vshll` widen / float 直载）、`store4`（bf16 RNE：`bits + 0x7fff + (bits>>16 & 1)` 的 `vaddq_u32+vshrn` 整数加精确复刻 host `to_bfloat16`）、`bf16_roundtrip`、`sum_squares`（4 链 + 标量尾）、`recalled_dot`/`update_core`（模板参数 `RoundKey`/`RoundQuery`）、`dot`（8 lane 双链 + pairwise fold `(l0+l1)+(l2+l3)` 匹配 `vaddvq`）。乘加全部 `vmulq+vaddq` 分开舍入（**不用 vfma**，匹配 `-ffp-contract=off`）；`#else` 标量回退逐元素模拟同序 4 链 → `FTT_GDN_SCALAR_ONLY` 构建可位级对拍。q/k 归一化的除法→倒数预乘（`1.0f/norm`）与求和序变化是声明的数值预算，由 bf16 state store 吸收。
+- **persistent.cpp.jinja 重写**：core 相三段循环全部 NEON 化 + q/k 范数移入 per-head gate 块预计算（每 head 一次，256× 消重）+ b/a 投影改 `gdn::dot`；norm 相 square_sum 改 cached per-head（`head != cached_norm_head` 才重算）+ inverse_rms 一次 rsqrt。新增 phase 标记 `gdn_core`（barrier 后）/`gdn_norm`（函数尾），`FTT_GDN_PHASE_MARK` 移植 gemv 模式。
+- **测试**（`test_native_quantized_kernels.py` 新增 6 用例）：kd=11/vd=10/pdim=18 小几何覆盖 NEON 尾；标量 oracle 参照对拍（rtol 1e-2，scratch dtype × 2）；NEON vs `FTT_GDN_SCALAR_ONLY` 构建 3 token state 演化 `array_equal` 位一致（scratch × round_qk 4 参数化，板端真 NEON 硬件 6 用例全过）。
+
+实测（§5.3 fault 纪律，同窗口；干扰轮以 fault/wall/cores_active 剔除）：
+
+| 指标 | rows（前） | gdn（后） |
+|---|---|---|
+| 整链吞吐 | 12.41 t/s（本轮对照；历史 12.83） | **13.98 ± 0.13（4 干净轮 14.16/13.78/13.96/14.01；同窗口 +12.7%，对历史基线 +8.9%）** |
+| GDN recurrent（6 层 site 求和/24 launch） | 16.01 ms/token | **5.26（3.0×）** |
+| 分相（worker-0 wall） | — | gdn_core 4.63 / gdn_norm 0.18 ms/token（norm 相仅 3.6%） |
+| 生成质量 | 连贯 | 连贯，**token 流与 rows 完全一致**（NEON 数值预算未引发分歧） |
+
+微基准预测 NEON 8.68 ms/token，实测 5.26 优于预测——微基准未含范数预计算与 cached norm 的完整收益。整链 78 ms/token 中 GDN 贡献 -10.7 ms，与吞吐增幅吻合。距 llama.cpp 14.36 还差 ~0.4 t/s（+2.9%）；下一目标站点为 lm_head（13.28，Q6_K 已贴墙）与 GDN in_proj（13.20，瓶颈未诊断）。
+
 ## 6. 已知问题与剩余工作
 
 1. ~~routed_experts~~：**已完成**（§5.5.1：多行交错内核 + D 相 prepare-once，41.1 → 27.75 ms/token，C/D 相已贴 DRAM 墙，无廉价剩余空间）。
-2. **下一轮主攻：GDN recurrent（16.01 ms/token）**——未动过；站点分桶显示其 compute-bound（权重流仅 ~MB 级而耗时 16 ms），2× 以上空间。其次 lm_head（13.28，Q6_K 31 GB/s 已贴墙，只能降流量或换形态）、GDN in_proj（13.20，Q4_0 组形态已试无收益 §5.5.2——需先诊断真实瓶颈再动手）。
+2. ~~GDN recurrent~~：**已完成**（§5.6：NEON 全量重写，16.01 → 5.26 ms/token 3.0×，整链 13.98 ± 0.13 t/s）。剩余主攻：**lm_head（13.28 ms/token，Q6_K 31 GB/s 已贴 DRAM 墙——只能降流量或换形态）**、GDN in_proj（13.20，Q4_0 组形态已试无收益 §5.5.2——需先诊断真实瓶颈再动手）、attention 其它（8.28）。距 llama.cpp 14.36 差 ~0.4 t/s。
 3. **dense 逐行内核教训**（§5.5.2）：dot_rows 推广实测净负面已回退；重试前必须先单独微基准定位这些站点的真实瓶颈（OMP 粒度 / row-buffer / 算术吞吐候选），方向若成立应做 Q8_0 多行（out_proj/k/v/shared 系列均为 Q8_0/Q5_0）。
 4. **prefill 口径**：同基线文档 §6.1（逐 token 重读权重，无批量行向融合）。llama.cpp pp128 30.67 t/s，我们无对应物。
 5. **本地 Mac 测试环境**：`PYTHONPATH=fmstub` + `FLAGMEGA_TRITON_DIR` 可跑 `test_native_quantized_kernels.py` 子集（`-k` 选择），但该文件全量跑在 `test_native_decoders_match_gguf_reference_layout` 处 abort（HEAD 既有，跨用例交互）；板上同文件 43 通过 + 3 个 int8 用例编译失败（测试 harness 编译 flag 缺 dotprod `-march`，既有问题）。
@@ -334,9 +354,10 @@ taskset -c 0,1,6-11 ~/llama.cpp-src/build/bin/llama-bench -m $GGUF -p 0,128 -n 2
   - `w35b-a3b-moe2`：chunk=64/32/8 + 画像模板（未定论，已被 static 取代）；
   - `w35b-a3b-static`：Phase A/C `static_loop` + Phase D slot 并行 + `ftt_moe_partial` 归并 + `FTT_MOE_PHASE_MARK` 分相计时；同窗口暖跑 **10.49–10.87 tok/s（当前最优实测）**（§5.1/§5.2b 数据来源）；
   - `w35b-a3b-costream`：Phase D 改全队按专家轮转协同流（§5.2b）——实测对 D_down 无改善（21.8 → 21.5 ms/token），与 static 等同；该形态已保留为模板当前形态（代码更简单，且下轮 prepare-once 优化与形态无关）。
-  - `w35b-a3b-rows`：**多行交错内核（§5.5.1）**，当前最优实测 **12.83 tok/s**；模板/内核/renderer 状态与仓库工作树一致。
+  - `w35b-a3b-rows`：多行交错内核（§5.5.1），GDN 重写前的对照基线 12.83 tok/s（本轮同窗口干净轮 12.41）；模板/内核/renderer 状态与仓库工作树一致。
   - `w35b-a3b-rows2`：dense 逐行内核 dot_rows 推广（§5.5.2）——实测零收益/净负面，**代码已回退，artifact 作废**（保留在板上供复查）。
-- **模板形态备注**：仓库/板端 `quantized_moe_decode/platforms/cpu_worker/gemv.cpp.jinja` 当前为多行交错形态（§5.5.1，`w35b-a3b-rows`）；`w35b-a3b-static`/`costream` artifact 由旧形态构建，可复现 §5.2b 对照。dense 模板（block_fp8 / matmul_glu）保持逐行形态（§5.5.2 证伪后回退）。
+  - `w35b-a3b-gdn`：**GDN recurrent NEON 全量重写（§5.6）**，当前最优实测 **13.98 ± 0.13 tok/s**（4 干净轮 14.16/13.78/13.96/14.01，峰 14.16）；含 `gdn_core`/`gdn_norm` phase 标记；token 流与 rows 完全一致。构建实测 import 0.1s + compile 22.3s + artifact 写盘 144.9s（冷写 19.4 GiB）。
+- **模板形态备注**：仓库/板端 `quantized_moe_decode/platforms/cpu_worker/gemv.cpp.jinja` 当前为多行交错形态（§5.5.1，`w35b-a3b-rows`）；`w35b-a3b-static`/`costream` artifact 由旧形态构建，可复现 §5.2b 对照。dense 模板（block_fp8 / matmul_glu）保持逐行形态（§5.5.2 证伪后回退）。GDN 模板 `gdn_recurrent/platforms/cpu_worker/persistent.cpp.jinja` 当前为 NEON 重写形态（§5.6，`w35b-a3b-gdn`），NEON 原语在 `ftt/include/ftt/gdn_ops.h`（`FTT_GDN_SCALAR_ONLY` 可强制标量回退，用于位一致对拍）。
 - **检查点**：GGUF `/home/radxa/models/qwen35-35b-a3b-gguf/Qwen3.5-35B-A3B-Q4_0.gguf`（20,836,243,264 字节）；tokenizer `/home/radxa/models/qwen35-35b-a3b`。
 - **llama.cpp 基线构建**：源码 `/home/radxa/llama.cpp-src`（commit aa631e0，2026-11-30），`build/`（Release，gcc 12.2，默认配置含 dotprod 探测）；二进制 `build/bin/{llama-cli,llama-bench}`；预装 `/usr/share/cix/bin/llama-cli`（bld 5929）不支持 `qwen3_5_moe`。
 - **执行策略**：`cpu-worker/v1`，worker=8；编译 flags 同基线文档 §4.1（`-march=armv8-a -fopenmp -ffp-contract=off -DFTT_CPU_NO_SVE_DOT -DFTT_CPU_INT8_ACTIVATIONS`）。
