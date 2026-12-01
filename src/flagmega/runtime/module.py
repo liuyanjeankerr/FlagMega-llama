@@ -2554,12 +2554,59 @@ def _map_readonly_rdata(torch, path, nbytes, offset, segment_nbytes):
     with open(path, "rb") as image:
         if os.fstat(image.fileno()).st_size != nbytes:
             raise ArtifactError("Readonly rdata image size does not match its index.")
-        mapping = mmap.mmap(image.fileno(), nbytes, access=mmap.ACCESS_READ)
+        if os.environ.get("FLAGMEGA_RDATA_ANON_THP") == "1":
+            mapping = _copy_rdata_to_anonymous_huge_pages(image, nbytes)
+        else:
+            mapping = mmap.mmap(image.fileno(), nbytes, access=mmap.ACCESS_READ)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         host = torch.frombuffer(mapping, dtype=torch.uint8)
     host._readonly_mapping = mapping
     return host.narrow(0, offset, segment_nbytes)
+
+
+def _copy_rdata_to_anonymous_huge_pages(image, nbytes):
+    """Experimental (FLAGMEGA_RDATA_ANON_THP=1): serve rdata from 2 MiB pages.
+
+    File mappings cannot use transparent huge pages without
+    CONFIG_READ_ONLY_THP_FOR_FS, so every 4 KiB page of a multi-GiB image costs
+    its own TLB walk.  This copies the already verified image into an
+    anonymous MADV_HUGEPAGE mapping and drops the file's page cache so the
+    image is not resident twice.  The copy is private and not shared between
+    processes; the file stays the source of truth.
+    """
+
+    import mmap
+    import sys
+    import time
+
+    started = time.time()
+    mapping = mmap.mmap(-1, nbytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
+                        prot=mmap.PROT_READ | mmap.PROT_WRITE)
+    if hasattr(mmap, "MADV_HUGEPAGE"):
+        mapping.madvise(mmap.MADV_HUGEPAGE)
+    view = memoryview(mapping)
+    chunk = 64 << 20
+    try:
+        offset = 0
+        while offset < nbytes:
+            count = image.readinto(view[offset:min(offset + chunk, nbytes)])
+            if not count:
+                raise ArtifactError("Readonly rdata image ended before its indexed size.")
+            if hasattr(os, "posix_fadvise"):
+                os.posix_fadvise(image.fileno(), offset, count, os.POSIX_FADV_DONTNEED)
+            offset += count
+    finally:
+        view.release()
+    huge = None
+    try:
+        with open("/proc/self/smaps_rollup") as rollup:
+            huge = next((line.split()[1] for line in rollup if line.startswith("AnonHugePages:")), None)
+    except OSError:
+        pass
+    print(f"[flagmega-rdata] anonymous THP copy {nbytes / (1 << 30):.2f} GiB in {time.time() - started:.1f}s, "
+          f"process AnonHugePages {huge} kB", file=sys.stderr, flush=True)
+    return mapping
 
 
 def _triton_readonly_device_pool(pool, codegen, module):
