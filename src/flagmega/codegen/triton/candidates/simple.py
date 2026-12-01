@@ -233,7 +233,8 @@ def _rms_vector_schedule(contract, parameters):
 
 
 class QuantizedMoeDecodeCandidateProvider:
-    op_names = frozenset({"nn.quantized_moe_decode"})
+    op_names = frozenset({"nn.quantized_moe_decode", "nn.quantized_moe_shared_decode",
+                          "nn.quantized_moe_packed_shared_decode"})
 
     def propose(self, node: Node, context: TritonCandidateContext) -> TritonCandidateProposal | None:
         # The fused expert walk is defined by the FTT quantized dot

@@ -36,8 +36,13 @@ class Qwen35MoeGgufConfig(Qwen35MoeConfig):
 class Qwen35MoeGgufImporter:
     """Import text inference only; vision and speculative MTP stay out of scope."""
 
-    def __init__(self, checkpoint, *, layer=None, revision=None, block_size=256, num_blocks=16):
+    def __init__(self, checkpoint, *, layer=None, revision=None, block_size=256, num_blocks=16,
+                 fused_shared_expert=True, packed_experts=True):
         self.checkpoint = checkpoint_from_path(checkpoint) if isinstance(checkpoint, (str, Path)) else checkpoint
+        # False keeps the shared expert as separate graph ops (A/B baseline).
+        self.fused_shared_expert = bool(fused_shared_expert)
+        # False keeps the three GGUF expert banks (A/B baseline for packing).
+        self.packed_experts = bool(packed_experts)
         quant = self.checkpoint.config.get("quantization_config", {})
         if quant.get("quant_method") != "gguf":
             raise ImporterError("Native Qwen3.5 MoE decode requires a GGUF checkpoint.")
@@ -105,6 +110,32 @@ class Qwen35MoeGgufImporter:
             raise ImporterError('Qwen3.5 MoE GGUF shared expert gate must stay unquantized.')
         return {**infos, key: replace(info, dtype=DType.BFLOAT16, shape=(1, self.config.hidden_size),
                                       data_offsets=None, physical_shape=None)}
+
+    EXPERT_KEYS = ('mlp.experts.gate_proj.weight', 'mlp.experts.up_proj.weight', 'mlp.experts.down_proj.weight')
+    PACKED_EXPERT_KEY = 'mlp.experts.packed'
+
+    def _packed_expert_infos(self, infos):
+        """Replace the three expert banks with one per-expert packed bank.
+
+        Only when the fused shared-expert op applies and gate/up share an
+        encoding (rows interleave).  The packed info's quant_type records both
+        encodings so decoder signatures still split layers whose down bank
+        differs (Q4_0 vs Q4_1).  forward() builds the bytes offline.
+        """
+        from flagmega.ir.ops.nn.quantized_moe_decode import packed_expert_layout
+        c = self.config
+        gate, up, down = (infos[key] for key in self.EXPERT_KEYS)
+        shared = tuple(infos['mlp.shared_expert.' + part + '_proj.weight'].quant_type for part in ('gate', 'up', 'down'))
+        if (not self.packed_experts or not self.fused_shared_expert or None in shared or shared[0] != shared[1]
+                or gate.quant_type is None or gate.quant_type != up.quant_type or down.quant_type is None):
+            return infos
+        *_, expert_bytes = packed_expert_layout(c.hidden_size, c.intermediate_size, gate.quant_type, down.quant_type)
+        packed = replace(gate, key=self.PACKED_EXPERT_KEY, dtype=DType.UINT8, shape=(c.num_experts, expert_bytes),
+                         data_offsets=None, quant_type=f'packed:{gate.quant_type}/{down.quant_type}',
+                         physical_shape=(c.num_experts, expert_bytes))
+        result = {key: info for key, info in infos.items() if key not in self.EXPERT_KEYS}
+        result[self.PACKED_EXPERT_KEY] = packed
+        return result
 
     def _split_query_gate_infos(self, infos):
         """Per-head [query, gate] row split, expressed on the packed weight.
@@ -196,6 +227,42 @@ class Qwen35MoeGgufImporter:
             def moe(self, value, weights, infos, name):
                 if infos['mlp.gate.weight'].quant_type is not None:
                     raise ImporterError('Qwen3.5 MoE GGUF router must stay unquantized.')
+                gate_key, up_key = 'mlp.shared_expert.gate_proj.weight', 'mlp.shared_expert.up_proj.weight'
+                down_key = 'mlp.shared_expert.down_proj.weight'
+                shared_encodings = tuple(infos[key].quant_type for key in (gate_key, up_key, down_key))
+                packed_key = importer.PACKED_EXPERT_KEY
+                if packed_key in infos:
+                    # Same op as below over one per-expert packed bank (see
+                    # _packed_expert_infos); the bytes are reordered offline.
+                    expert_encoding, down_encoding = infos[packed_key].quant_type.split(':', 1)[1].split('/')
+                    return F.nn.quantized_moe_packed_shared_decode(
+                        value, weights['mlp.gate.weight'], weights[packed_key],
+                        weights[gate_key], weights[up_key], weights[down_key],
+                        weights['mlp.shared_expert_gate.weight'],
+                        top_k=c.num_experts_per_tok, intermediate_size=c.intermediate_size,
+                        gate_weight_encoding=expert_encoding, up_weight_encoding=expert_encoding,
+                        down_weight_encoding=down_encoding,
+                        shared_gate_weight_encoding=shared_encodings[0],
+                        shared_up_weight_encoding=shared_encodings[1],
+                        shared_down_weight_encoding=shared_encodings[2], name=name + '_moe_output')
+                if (importer.fused_shared_expert and None not in shared_encodings
+                        and shared_encodings[0] == shared_encodings[1]):
+                    # One op: routed experts plus the shared expert, which
+                    # rides the routed kernel's phases instead of running six
+                    # separate kernel events (GLU, gate dot, sigmoid, mul,
+                    # down, add).  Same BF16 boundaries as the branch below.
+                    return F.nn.quantized_moe_shared_decode(
+                        value, weights['mlp.gate.weight'], weights['mlp.experts.gate_proj.weight'],
+                        weights['mlp.experts.up_proj.weight'], weights['mlp.experts.down_proj.weight'],
+                        weights[gate_key], weights[up_key], weights[down_key],
+                        weights['mlp.shared_expert_gate.weight'],
+                        top_k=c.num_experts_per_tok,
+                        gate_weight_encoding=infos['mlp.experts.gate_proj.weight'].quant_type,
+                        up_weight_encoding=infos['mlp.experts.up_proj.weight'].quant_type,
+                        down_weight_encoding=infos['mlp.experts.down_proj.weight'].quant_type,
+                        shared_gate_weight_encoding=shared_encodings[0],
+                        shared_up_weight_encoding=shared_encodings[1],
+                        shared_down_weight_encoding=shared_encodings[2], name=name + '_moe_output')
                 routed = F.nn.quantized_moe_decode(
                     value, weights['mlp.gate.weight'], weights['mlp.experts.gate_proj.weight'],
                     weights['mlp.experts.up_proj.weight'], weights['mlp.experts.down_proj.weight'],
@@ -203,7 +270,6 @@ class Qwen35MoeGgufImporter:
                     gate_weight_encoding=infos['mlp.experts.gate_proj.weight'].quant_type,
                     up_weight_encoding=infos['mlp.experts.up_proj.weight'].quant_type,
                     down_weight_encoding=infos['mlp.experts.down_proj.weight'].quant_type, name=name + '_routed_experts')
-                gate_key, up_key = 'mlp.shared_expert.gate_proj.weight', 'mlp.shared_expert.up_proj.weight'
                 if infos[gate_key].quant_type is not None and infos[up_key].quant_type is not None:
                     scale = F.builtin.splat_const(
                         tensor_type('float32',
@@ -282,6 +348,7 @@ class Qwen35MoeGgufImporter:
                     prefix = f'{importer.model_prefix}layers.{layer}.'
                     infos = {key: importer.info(prefix + key, shape) for key, shape in shapes.items()}
                     infos = importer._shared_gate_info(infos)
+                    infos = importer._packed_expert_infos(infos)
                     if kind == 'full_attention':
                         infos = importer._split_query_gate_infos(infos)
                     signature = (kind,
@@ -293,7 +360,28 @@ class Qwen35MoeGgufImporter:
                     local_layer = indices[kind]
                     indices[kind] += 1
                     gate_key = 'self_attn.gate_proj.weight'
-                    weights = {key: self.weight_at(prefix + key, shapes[key]) for key in keys if key != gate_key}
+                    packed_key = importer.PACKED_EXPERT_KEY
+                    weights = {key: self.weight_at(prefix + key, shapes[key]) for key in keys
+                               if key not in (gate_key, packed_key)}
+                    if packed_key in keys:
+                        # Constant island: interleave each expert's gate/up
+                        # rows ([E, I, 2, row]) and append its down rows, one
+                        # [E, expert_bytes] UINT8 bank; a pure byte permutation.
+                        gate_bank, up_bank, down_bank = (self.weight_at(prefix + key, shapes[key])
+                                                         for key in importer.EXPERT_KEYS)
+                        experts, rows, row_bytes = (d.fixed_value for d in gate_bank.type.shape)
+                        pair = F.tensors.concat(
+                            *(F.tensors.reshape(bank, (experts, rows, 1, row_bytes),
+                                                name=f'layer_{layer}_expert_{part}_rows')
+                              for part, bank in (('gate', gate_bank), ('up', up_bank))),
+                            axis=2, name=f'layer_{layer}_expert_gate_up_pairs')
+                        down_rows, down_bytes = (d.fixed_value for d in down_bank.type.shape[1:])
+                        weights[packed_key] = F.tensors.concat(
+                            F.tensors.reshape(pair, (experts, rows * 2 * row_bytes),
+                                              name=f'layer_{layer}_expert_gate_up_block'),
+                            F.tensors.reshape(down_bank, (experts, down_rows * down_bytes),
+                                              name=f'layer_{layer}_expert_down_block'),
+                            axis=1, name=f'layer_{layer}_expert_bank')
                     shared_gate_key = 'mlp.shared_expert_gate.weight'
                     weights[shared_gate_key] = F.tensors.cast(
                         F.tensors.reshape(weights[shared_gate_key], (1, c.hidden_size)), 'bfloat16',

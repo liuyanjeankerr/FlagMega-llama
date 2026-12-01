@@ -67,10 +67,15 @@ def summary(imported):
         elif node.op == "nn.matmul_glu":
             name = node.attrs["gate_weight_encoding"]
             encodings[name] = encodings.get(name, 0) + 1
-        elif node.op == "nn.quantized_moe_decode":
+        elif node.op in ("nn.quantized_moe_decode", "nn.quantized_moe_shared_decode",
+                         "nn.quantized_moe_packed_shared_decode"):
             name = node.attrs.get("gate_weight_encoding") or node.attrs.get("gate_up_weight_encoding")
             down = node.attrs.get("down_weight_encoding")
             key = f"moe:{name}/{down}" if down != name else f"moe:{name}"
+            if node.op == "nn.quantized_moe_packed_shared_decode":
+                key = "packed-" + key
+            if node.op != "nn.quantized_moe_decode":
+                key += f"+shared:{node.attrs['shared_gate_weight_encoding']}/{node.attrs['shared_down_weight_encoding']}"
             encodings[key] = encodings.get(key, 0) + 1
     return {"functions": sorted(imported.function_map), "encodings": encodings,
             "calls": [node.attrs["callee"] for node in imported.nodes if node.op == "builtin.call"]}
@@ -78,6 +83,20 @@ def summary(imported):
 
 def is_moe(checkpoint):
     return checkpoint.config.get("model_type") == "qwen3_5_moe"
+
+
+def import_graph(checkpoint):
+    """import_model, with A/B switches for the MoE importer:
+    FLAGMEGA_MOE_FUSED_SHARED=0 keeps the shared expert as separate graph ops,
+    FLAGMEGA_MOE_PACKED=0 keeps the three GGUF expert banks (no packed bank)."""
+    fused = os.environ.get("FLAGMEGA_MOE_FUSED_SHARED", "1") != "0"
+    packed = os.environ.get("FLAGMEGA_MOE_PACKED", "1") != "0"
+    if is_moe(checkpoint) and not (fused and packed):
+        from flagmega.importer.model import apply_numerical_profile
+        from flagmega.importer.qwen3_5_moe.gguf import Qwen35MoeGgufImporter
+        module = Qwen35MoeGgufImporter(checkpoint, fused_shared_expert=fused, packed_experts=packed).import_module()
+        return apply_numerical_profile(module, "nncase")
+    return import_model(checkpoint)
 
 
 def run_moe_generation(runtime, tokenizer, ids, steps, out):
@@ -208,7 +227,7 @@ def main():
             keys += ("expert_count", "experts_used", "moe_intermediate_size", "shared_expert_intermediate_size")
         print("config", json.dumps({k: config[k] for k in keys if k in config}), flush=True)
         started = time.time()
-        imported = import_model(checkpoint)
+        imported = import_graph(checkpoint)
         info = summary(imported)
         print("import seconds", round(time.time() - started, 1), json.dumps(info), flush=True)
         (out / "import.json").write_text(json.dumps(info, indent=1))
@@ -227,7 +246,7 @@ def main():
         return
 
     steps = int(sys.argv[3]) if len(sys.argv) > 3 else 16
-    imported = import_model(checkpoint)
+    imported = import_graph(checkpoint)
     started = time.time()
     resolver = PackedResolver(checkpoint)
     reference = TorchEvaluator(resolver)

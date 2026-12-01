@@ -1,6 +1,16 @@
 // flagmega-kernel: quantized_moe_decode/gemv platform=cpu_worker
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <string_view>
+#if defined(__linux__)
+#include <sched.h>
+#define FTT_MOE_TRACE_CPU() sched_getcpu()
+#else
+#define FTT_MOE_TRACE_CPU() (-1)
+#endif
 #include <ftt/quantized_ops.h>
 #include <ftt/phase_profile.h>
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
@@ -11,9 +21,38 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.worker_identity() }}
     auto *const ftt_source = {{ call.value | cppexpr }};
     const float *const ftt_router = {{ call.router_weight | cppexpr }};
+    // Expert row addressing.  Separate GGUF banks keep each expert's gate, up
+    // and down blocks in three tensors ~150 MB apart; the packed bank stores
+    // one expert as [I rows of (gate_i | up_i)][H down rows], so a worker that
+    // owns a slot streams one contiguous block for gate/up and then down.
+{% if call.packed | default(false) %}
+    const auto *const ftt_bank = reinterpret_cast<const unsigned char *>({{ call.expert_bank | cppexpr }});
+    constexpr ftt::dim_t ftt_moe_gateup_stride = 2LL * {{ call.gate_row_bytes }}LL;
+    auto ftt_moe_gate_row = [&](ftt::dim_t ftt_e, ftt::dim_t ftt_r) {
+        return ftt_bank + ftt_e * {{ call.expert_bytes }}LL + ftt_r * ftt_moe_gateup_stride;
+    };
+    auto ftt_moe_up_row = [&](ftt::dim_t ftt_e, ftt::dim_t ftt_r) {
+        return ftt_moe_gate_row(ftt_e, ftt_r) + {{ call.gate_row_bytes }}LL;
+    };
+    auto ftt_moe_down_row = [&](ftt::dim_t ftt_e, ftt::dim_t ftt_h) {
+        return ftt_bank + ftt_e * {{ call.expert_bytes }}LL + {{ call.down_offset }}LL
+            + ftt_h * {{ call.down_row_bytes }}LL;
+    };
+{% else %}
     const auto *const ftt_gate = reinterpret_cast<const unsigned char *>({{ call.gate_weight | cppexpr }});
     const auto *const ftt_up = reinterpret_cast<const unsigned char *>({{ call.up_weight | cppexpr }});
     const auto *const ftt_down = reinterpret_cast<const unsigned char *>({{ call.down_weight | cppexpr }});
+    constexpr ftt::dim_t ftt_moe_gateup_stride = {{ call.gate_row_bytes }}LL;
+    auto ftt_moe_gate_row = [&](ftt::dim_t ftt_e, ftt::dim_t ftt_r) {
+        return ftt_gate + (ftt_e * {{ call.intermediate }}LL + ftt_r) * {{ call.gate_row_bytes }}LL;
+    };
+    auto ftt_moe_up_row = [&](ftt::dim_t ftt_e, ftt::dim_t ftt_r) {
+        return ftt_up + (ftt_e * {{ call.intermediate }}LL + ftt_r) * {{ call.gate_row_bytes }}LL;
+    };
+    auto ftt_moe_down_row = [&](ftt::dim_t ftt_e, ftt::dim_t ftt_h) {
+        return ftt_down + (ftt_e * {{ call.hidden }}LL + ftt_h) * {{ call.down_row_bytes }}LL;
+    };
+{% endif %}
     auto *const ftt_result = {{ call.result | cppexpr }};
     // One decode stream serializes whole launches (the launch mutex), so
     // function-scope scratch is a safe cross-worker handoff surface.
@@ -22,6 +61,54 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     static ftt::dim_t ftt_moe_slots[{{ call.top_k }}];
     static float ftt_moe_activated[{{ call.top_k }}][{{ call.intermediate }}];
     static float ftt_moe_partial[{{ call.top_k }}][{{ call.hidden }}];
+{% if call.shared | default(false) %}
+    // Shared expert: always active, gated by bf16(sigmoid(bf16(x . s))).  It
+    // runs as one extra slot of phases A/C/D, so it adds no kernel events.
+    const auto *const ftt_shared_gate = reinterpret_cast<const unsigned char *>({{ call.shared_gate_weight | cppexpr }});
+    const auto *const ftt_shared_up = reinterpret_cast<const unsigned char *>({{ call.shared_up_weight | cppexpr }});
+    const auto *const ftt_shared_down = reinterpret_cast<const unsigned char *>({{ call.shared_down_weight | cppexpr }});
+    auto *const ftt_shared_row = {{ call.shared_gate_row | cppexpr }};
+    static float ftt_moe_shared_scale;
+    static float ftt_moe_shared_activated[{{ call.shared_intermediate }}];
+    static float ftt_moe_shared_out[{{ call.hidden }}];
+{% endif %}
+    // Work schedule, read once per process (FTT_MOE_SCHEDULE):
+    //   dynamic  (default) workers claim row chunks from shared atomic
+    //            counters, so fast cores take more chunks and the barrier
+    //            waits only for the last chunk, not for the slowest worker's
+    //            whole share (§5.11: per-call worker spread ~23%);
+    //   slot     slot-local C->D when top_k % workers == 0, else costream;
+    //   costream static partitions with the team co-streaming each slot.
+    // Chunk rows (FTT_MOE_CHUNK_C for gate/up rows, FTT_MOE_CHUNK_D for down
+    // rows) must be multiples of 4 dividing the row count; others fall back
+    // to 4.  Every schedule changes only which worker computes a row, never a
+    // row's arithmetic or the slot-major merge order: results are bitwise equal.
+    static const int ftt_moe_schedule = [] {
+        const char *value = std::getenv("FTT_MOE_SCHEDULE");
+        if (value != nullptr && std::string_view(value) == "slot") return 1;
+        if (value != nullptr && std::string_view(value) == "costream") return 2;
+        return 0;
+    }();
+    static const ftt::dim_t ftt_moe_chunk_c = [] {
+        const char *value = std::getenv("FTT_MOE_CHUNK_C");
+        const ftt::dim_t rows = value != nullptr ? std::atoll(value) : 32;
+        const bool valid = rows >= 4 && rows % 4 == 0 && {{ call.intermediate }}LL % rows == 0
+{% if call.shared | default(false) %}
+            && {{ call.shared_intermediate }}LL % rows == 0
+{% endif %}
+            ;
+        return valid ? rows : ftt::dim_t(4);
+    }();
+    static const ftt::dim_t ftt_moe_chunk_d = [] {
+        const char *value = std::getenv("FTT_MOE_CHUNK_D");
+        const ftt::dim_t rows = value != nullptr ? std::atoll(value) : 128;
+        return rows >= 4 && rows % 4 == 0 && {{ call.hidden }}LL % rows == 0 ? rows : ftt::dim_t(4);
+    }();
+    // One cache line per counter: every claim is a contended fetch_add.
+    struct alignas(64) ftt_moe_counter_t { std::atomic<ftt::dim_t> value{0}; };
+    static ftt_moe_counter_t ftt_moe_next_c;
+    static ftt_moe_counter_t ftt_moe_next_d;
+    const bool ftt_moe_dynamic = ftt_moe_schedule == 0;
 
     // Phase wall-clock attribution: worker 0 accumulates wall seconds between
     // the marks that follow each team barrier, so every bucket includes the
@@ -40,17 +127,40 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         return true;
     }();
     (void)ftt_phase_registered;
+    static double ftt_phase_worker_seconds[32][5] = {};
+    static int ftt_phase_worker_launch = 0;
+    static const int ftt_phase_trace_launches = [] {
+        const char *value = std::getenv("FTT_MOE_WORKER_TRACE");
+        return value != nullptr ? std::atoi(value) : 0;
+    }();
     const bool ftt_phase_on = ftt_thread == 0 && ftt::phase_profile::enabled();
+    const bool ftt_phase_any_on = ftt::phase_profile::enabled();
     std::chrono::steady_clock::time_point ftt_phase_last;
-    if (ftt_phase_on) {
+    if (ftt_phase_any_on) {
         ftt_phase_last = std::chrono::steady_clock::now();
     }
 #define FTT_MOE_PHASE_MARK(index)                                                                      \
-    if (ftt_phase_on) {                                                                                \
+    if (ftt_phase_any_on) {                                                                            \
         const std::chrono::steady_clock::time_point ftt_phase_now = std::chrono::steady_clock::now();  \
-        ftt_phase_seconds[index] +=                                                                    \
+        const double ftt_phase_delta =                                                                 \
             std::chrono::duration<double>(ftt_phase_now - ftt_phase_last).count();                     \
+        if (ftt_phase_on) {                                                                            \
+            ftt_phase_seconds[index] += ftt_phase_delta;                                               \
+        }                                                                                              \
+        if (ftt_thread < 32) {                                                                         \
+            ftt_phase_worker_seconds[ftt_thread][index] += ftt_phase_delta;                            \
+        }                                                                                              \
         ftt_phase_last = ftt_phase_now;                                                                \
+    }
+    // Worker-local busy time: issued just before a phase's barrier, it charges
+    // this worker's own work (phase start to its arrival) without the wait, so
+    // the spread across workers measures load imbalance; PHASE_MARK above
+    // ends at the barrier release and is the same on every worker.
+    static double ftt_phase_worker_busy[32][5] = {};
+#define FTT_MOE_WORK_DONE(index)                                                                       \
+    if (ftt_phase_any_on && ftt_thread < 32) {                                                         \
+        ftt_phase_worker_busy[ftt_thread][index] += std::chrono::duration<double>(                     \
+            std::chrono::steady_clock::now() - ftt_phase_last).count();                                \
     }
 
     // Phase A: router logits, 4 expert rows per iteration.  One 64-byte fp32
@@ -60,6 +170,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     // 32-row block of the router matrix (one stream, no dispatch queue; the
     // dynamic queue serialises every worker's first visit on one lock).
 {{ entry.static_loop("local_router_group", call.router_groups) }}
+        ftt::quantized::prefetch_bytes(ftt_router + (local_router_group * 4 + 4) * {{ call.hidden }}LL * 4LL);
         float ftt_moe_group_logits[4];
         ftt::quantized::dot_rows_f32(ftt_router + local_router_group * 4 * {{ call.hidden }}LL,
                                      {{ call.hidden }}LL, {{ call.hidden }}LL, ftt_source,
@@ -67,6 +178,23 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         for (int ftt_moe_i = 0; ftt_moe_i < 4; ++ftt_moe_i)
             ftt_moe_logits[local_router_group * 4 + ftt_moe_i] = ftt_moe_group_logits[ftt_moe_i];
     }
+{% if call.shared | default(false) %}
+    // The shared gate scalar on the last worker; the barrier below publishes
+    // it.  FP32 accumulation of the BF16 operands, then the BF16 boundaries of
+    // the unfused matmul and sigmoid.
+    if (ftt_thread == ftt_threads - 1) {
+        float ftt_shared_sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        FTT_NO_UNROLL
+        for (ftt::dim_t ftt_shared_k = 0; ftt_shared_k < {{ call.hidden }}LL; ftt_shared_k += 4)
+            for (int ftt_shared_i = 0; ftt_shared_i < 4; ++ftt_shared_i)
+                ftt_shared_sums[ftt_shared_i] += ftt::to_float(ftt_source[ftt_shared_k + ftt_shared_i])
+                    * ftt::to_float(ftt_shared_row[ftt_shared_k + ftt_shared_i]);
+        const float ftt_shared_signal = ftt::to_float(ftt::to_bfloat16(
+            (ftt_shared_sums[0] + ftt_shared_sums[1]) + (ftt_shared_sums[2] + ftt_shared_sums[3])));
+        ftt_moe_shared_scale = ftt::to_float(ftt::to_bfloat16(ftt::sigmoid(ftt_shared_signal)));
+    }
+{% endif %}
+    FTT_MOE_WORK_DONE(0)
 {{ entry.team_barrier() }}
     FTT_MOE_PHASE_MARK(0)
 
@@ -109,17 +237,141 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         FTT_NO_UNROLL
         for (ftt::dim_t ftt_moe_slot = 0; ftt_moe_slot < {{ call.top_k }}LL; ++ftt_moe_slot)
             ftt_moe_scores[ftt_moe_slot] /= ftt_moe_selected;
+        // The previous call's claims all finished before its D barrier, and
+        // the barrier below (acquire/release) publishes these resets.
+        ftt_moe_next_c.value.store(0, std::memory_order_relaxed);
+        ftt_moe_next_d.value.store(0, std::memory_order_relaxed);
     }
+    FTT_MOE_WORK_DONE(1)
 {{ entry.team_barrier() }}
     FTT_MOE_PHASE_MARK(1)
 
-    // Phase C: the selected experts' fused gate/up GEMV, 4 rows per iteration.
-    // The activation row is quantized once and shared by every expert row of
-    // this call.  Each 4-row group stays inside one slot (intermediate % 4 ==
-    // 0), so one expert's gate stream and one up stream serve the whole
-    // group.  `schedule(static)` with 8 workers hands each worker one
-    // contiguous 512-row block, i.e. exactly one expert: a single 590 KB gate
-    // stream and a single 590 KB up stream per worker, no dispatch queue.
+    // Phase C (+ routed D when slot-local): the selected experts' fused
+    // gate/up GEMV, 4 rows per iteration, the activation row quantized once.
+    //
+    // Slot-local form (top_k % workers == 0, e.g. 8 workers x top-8): every
+    // worker owns whole slots, so the worker that computes slot s's activated
+    // row is the only reader its down projection needs.  It streams slot s's
+    // gate/up rows and then, with no barrier, the same expert's down rows, so
+    // a worker that drew a fast expert never waits for a slow one between C
+    // and D; only the shared expert's down below still needs the team.  Each
+    // row's arithmetic and the slot-major partials are unchanged, so results
+    // are bitwise those of the co-streamed form.  The worker count is a
+    // runtime value (`flagmega_set_worker_count`), hence a runtime branch,
+    // uniform across the team, which keeps the worksharing loops legal.
+    //
+    // Dynamic form: the C work is top_k x (I / chunk_c) routed units plus
+    // Is / chunk_c shared units, claimed in slot-major order with one relaxed
+    // fetch_add each; a unit is chunk_c consecutive gate/up row pairs of one
+    // expert, i.e. one contiguous stream in the packed bank.  The barrier
+    // below publishes every activated row before Phase D.
+    const bool ftt_moe_slot_local = ftt_moe_schedule == 1 && ({{ call.top_k }}LL % ftt_threads) == 0;
+    if (ftt_moe_dynamic) {
+        const auto ftt_moe_prepared = ftt::quantized::prepare<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+            ftt_source, {{ call.hidden }}LL);
+{% if call.shared | default(false) %}
+        // Same source and an int8 format quantize identically into the same
+        // thread-local buffers, so both prepared views stay valid together.
+        const auto ftt_shared_prepared = ftt::quantized::prepare<ftt::quantized::encoding::{{ call.shared_weight_encoding.lower() }}>(
+            ftt_source, {{ call.hidden }}LL);
+{% endif %}
+        const ftt::dim_t ftt_moe_per_slot = {{ call.intermediate }}LL / ftt_moe_chunk_c;
+        const ftt::dim_t ftt_moe_routed_units = {{ call.top_k }}LL * ftt_moe_per_slot;
+        const ftt::dim_t ftt_moe_units = ftt_moe_routed_units
+{% if call.shared | default(false) %}
+            + {{ call.shared_intermediate }}LL / ftt_moe_chunk_c
+{% endif %}
+            ;
+        for (ftt::dim_t ftt_moe_unit = ftt_moe_next_c.value.fetch_add(1, std::memory_order_relaxed);
+             ftt_moe_unit < ftt_moe_units;
+             ftt_moe_unit = ftt_moe_next_c.value.fetch_add(1, std::memory_order_relaxed)) {
+            if (ftt_moe_unit < ftt_moe_routed_units) {
+                const ftt::dim_t ftt_moe_slot = ftt_moe_unit / ftt_moe_per_slot;
+                const ftt::dim_t ftt_moe_first = (ftt_moe_unit % ftt_moe_per_slot) * ftt_moe_chunk_c;
+                const ftt::dim_t ftt_moe_expert = ftt_moe_slots[ftt_moe_slot];
+                FTT_NO_UNROLL
+                for (ftt::dim_t ftt_moe_row = ftt_moe_first; ftt_moe_row < ftt_moe_first + ftt_moe_chunk_c;
+                     ftt_moe_row += 4) {
+                    ftt::quantized::prefetch_bytes(ftt_moe_gate_row(ftt_moe_expert, ftt_moe_row) + 4096LL);
+                    ftt::quantized::prefetch_bytes(ftt_moe_up_row(ftt_moe_expert, ftt_moe_row) + 4096LL);
+                    float ftt_moe_gates[4];
+                    float ftt_moe_ups[4];
+                    ftt::quantized::dot_rows<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+                        ftt_moe_prepared, ftt_moe_gate_row(ftt_moe_expert, ftt_moe_row),
+                        ftt_moe_gateup_stride, {{ call.hidden }}LL, ftt_moe_gates);
+                    ftt::quantized::dot_rows<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+                        ftt_moe_prepared, ftt_moe_up_row(ftt_moe_expert, ftt_moe_row),
+                        ftt_moe_gateup_stride, {{ call.hidden }}LL, ftt_moe_ups);
+                    for (int ftt_moe_i = 0; ftt_moe_i < 4; ++ftt_moe_i)
+                        ftt_moe_activated[ftt_moe_slot][ftt_moe_row + ftt_moe_i] =
+                            ftt::silu(ftt_moe_gates[ftt_moe_i]) * ftt_moe_ups[ftt_moe_i];
+                }
+            }
+{% if call.shared | default(false) %}
+            else {
+                const ftt::dim_t ftt_shared_first = (ftt_moe_unit - ftt_moe_routed_units) * ftt_moe_chunk_c;
+                FTT_NO_UNROLL
+                for (ftt::dim_t ftt_shared_base = ftt_shared_first;
+                     ftt_shared_base < ftt_shared_first + ftt_moe_chunk_c; ftt_shared_base += 4) {
+                    float ftt_shared_gates[4];
+                    float ftt_shared_ups[4];
+                    ftt::quantized::dot_rows<ftt::quantized::encoding::{{ call.shared_weight_encoding.lower() }}>(
+                        ftt_shared_prepared, ftt_shared_gate + ftt_shared_base * {{ call.shared_gate_row_bytes }}LL,
+                        {{ call.shared_gate_row_bytes }}LL, {{ call.hidden }}LL, ftt_shared_gates);
+                    ftt::quantized::dot_rows<ftt::quantized::encoding::{{ call.shared_weight_encoding.lower() }}>(
+                        ftt_shared_prepared, ftt_shared_up + ftt_shared_base * {{ call.shared_gate_row_bytes }}LL,
+                        {{ call.shared_gate_row_bytes }}LL, {{ call.hidden }}LL, ftt_shared_ups);
+                    for (int ftt_shared_i = 0; ftt_shared_i < 4; ++ftt_shared_i) {
+                        const float ftt_shared_glu = ftt::to_float(ftt::to_bfloat16(
+                            ftt::silu(ftt_shared_gates[ftt_shared_i]) * ftt_shared_ups[ftt_shared_i]));
+                        ftt_moe_shared_activated[ftt_shared_base + ftt_shared_i] =
+                            ftt::to_float(ftt::to_bfloat16(ftt_shared_glu * ftt_moe_shared_scale));
+                    }
+                }
+            }
+{% endif %}
+        }
+    } else if (ftt_moe_slot_local) {
+        for (ftt::dim_t ftt_moe_slot = ftt_thread; ftt_moe_slot < {{ call.top_k }}LL; ftt_moe_slot += ftt_threads) {
+            const ftt::dim_t ftt_moe_expert = ftt_moe_slots[ftt_moe_slot];
+            const float ftt_moe_score = ftt_moe_scores[ftt_moe_slot];
+            // Re-prepared per slot: the down prepare below reuses the same
+            // thread-local quantization buffers.
+            const auto ftt_moe_prepared = ftt::quantized::prepare<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+                ftt_source, {{ call.hidden }}LL);
+            FTT_NO_UNROLL
+            for (ftt::dim_t ftt_moe_row = 0; ftt_moe_row < {{ call.intermediate }}LL; ftt_moe_row += 4) {
+                ftt::quantized::prefetch_bytes(ftt_moe_gate_row(ftt_moe_expert, ftt_moe_row) + 4096LL);
+                ftt::quantized::prefetch_bytes(ftt_moe_up_row(ftt_moe_expert, ftt_moe_row) + 4096LL);
+                float ftt_moe_gates[4];
+                float ftt_moe_ups[4];
+                ftt::quantized::dot_rows<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+                    ftt_moe_prepared, ftt_moe_gate_row(ftt_moe_expert, ftt_moe_row),
+                    ftt_moe_gateup_stride, {{ call.hidden }}LL, ftt_moe_gates);
+                ftt::quantized::dot_rows<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+                    ftt_moe_prepared, ftt_moe_up_row(ftt_moe_expert, ftt_moe_row),
+                    ftt_moe_gateup_stride, {{ call.hidden }}LL, ftt_moe_ups);
+                for (int ftt_moe_i = 0; ftt_moe_i < 4; ++ftt_moe_i)
+                    ftt_moe_activated[ftt_moe_slot][ftt_moe_row + ftt_moe_i] =
+                        ftt::silu(ftt_moe_gates[ftt_moe_i]) * ftt_moe_ups[ftt_moe_i];
+            }
+            const auto ftt_moe_slot_prepared = ftt::quantized::prepare<ftt::quantized::encoding::{{ call.down_weight_encoding.lower() }}>(
+                ftt_moe_activated[ftt_moe_slot], {{ call.intermediate }}LL);
+            FTT_NO_UNROLL
+            for (ftt::dim_t ftt_moe_h = 0; ftt_moe_h < {{ call.hidden }}LL; ftt_moe_h += 4) {
+                ftt::quantized::prefetch_bytes(ftt_moe_down_row(ftt_moe_expert, ftt_moe_h) + 4096LL);
+                float ftt_moe_downs[4];
+                ftt::quantized::dot_rows<ftt::quantized::encoding::{{ call.down_weight_encoding.lower() }}>(
+                    ftt_moe_slot_prepared, ftt_moe_down_row(ftt_moe_expert, ftt_moe_h),
+                    {{ call.down_row_bytes }}LL, {{ call.intermediate }}LL, ftt_moe_downs);
+                for (int ftt_moe_i = 0; ftt_moe_i < 4; ++ftt_moe_i)
+                    ftt_moe_partial[ftt_moe_slot][ftt_moe_h + ftt_moe_i] = ftt_moe_score * ftt_moe_downs[ftt_moe_i];
+            }
+        }
+    } else {
+    // Co-streamed form: `schedule(static)` over all slots' 4-row groups, then
+    // Phase D below after the barrier.  Each 4-row group stays inside one
+    // slot (intermediate % 4 == 0).
     const auto ftt_moe_prepared = ftt::quantized::prepare<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
         ftt_source, {{ call.hidden }}LL);
 {{ entry.static_loop("local_gateup_group", call.gateup_groups) }}
@@ -127,20 +379,52 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         const ftt::dim_t ftt_moe_slot = ftt_moe_base / {{ call.intermediate }}LL;
         const ftt::dim_t ftt_moe_row = ftt_moe_base % {{ call.intermediate }}LL;
         const ftt::dim_t ftt_moe_expert = ftt_moe_slots[ftt_moe_slot];
+        ftt::quantized::prefetch_bytes(ftt_moe_gate_row(ftt_moe_expert, ftt_moe_row) + 4096LL);
+        ftt::quantized::prefetch_bytes(ftt_moe_up_row(ftt_moe_expert, ftt_moe_row) + 4096LL);
         float ftt_moe_gates[4];
         float ftt_moe_ups[4];
         ftt::quantized::dot_rows<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
-            ftt_moe_prepared,
-            ftt_gate + (ftt_moe_expert * {{ call.intermediate }} + ftt_moe_row) * {{ call.gate_row_bytes }}LL,
-            {{ call.gate_row_bytes }}LL, {{ call.hidden }}LL, ftt_moe_gates);
+            ftt_moe_prepared, ftt_moe_gate_row(ftt_moe_expert, ftt_moe_row),
+            ftt_moe_gateup_stride, {{ call.hidden }}LL, ftt_moe_gates);
         ftt::quantized::dot_rows<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
-            ftt_moe_prepared,
-            ftt_up + (ftt_moe_expert * {{ call.intermediate }} + ftt_moe_row) * {{ call.gate_row_bytes }}LL,
-            {{ call.gate_row_bytes }}LL, {{ call.hidden }}LL, ftt_moe_ups);
+            ftt_moe_prepared, ftt_moe_up_row(ftt_moe_expert, ftt_moe_row),
+            ftt_moe_gateup_stride, {{ call.hidden }}LL, ftt_moe_ups);
         for (int ftt_moe_i = 0; ftt_moe_i < 4; ++ftt_moe_i)
             ftt_moe_activated[ftt_moe_slot][ftt_moe_row + ftt_moe_i] =
                 ftt::silu(ftt_moe_gates[ftt_moe_i]) * ftt_moe_ups[ftt_moe_i];
     }
+    }
+{% if call.shared | default(false) %}
+    // The shared expert's gate/up rows: a second static partition, so each
+    // worker still streams one routed expert plus one contiguous shared slice.
+    // prepare() quantizes a source identically for every int8 format, and the
+    // routed loop above is done with its prepared copy, so nothing is clobbered.
+    // (The dynamic form claimed the shared units with the routed ones.)
+    if (!ftt_moe_dynamic) {
+    const auto ftt_shared_prepared = ftt::quantized::prepare<ftt::quantized::encoding::{{ call.shared_weight_encoding.lower() }}>(
+        ftt_source, {{ call.hidden }}LL);
+{{ entry.static_loop("local_shared_group", call.shared_gateup_groups) }}
+        const ftt::dim_t ftt_shared_base = local_shared_group * 4;
+        float ftt_shared_gates[4];
+        float ftt_shared_ups[4];
+        ftt::quantized::dot_rows<ftt::quantized::encoding::{{ call.shared_weight_encoding.lower() }}>(
+            ftt_shared_prepared, ftt_shared_gate + ftt_shared_base * {{ call.shared_gate_row_bytes }}LL,
+            {{ call.shared_gate_row_bytes }}LL, {{ call.hidden }}LL, ftt_shared_gates);
+        ftt::quantized::dot_rows<ftt::quantized::encoding::{{ call.shared_weight_encoding.lower() }}>(
+            ftt_shared_prepared, ftt_shared_up + ftt_shared_base * {{ call.shared_gate_row_bytes }}LL,
+            {{ call.shared_gate_row_bytes }}LL, {{ call.hidden }}LL, ftt_shared_ups);
+        // BF16 boundaries of the unfused graph: the GLU result, then its
+        // product with the BF16 sigmoid gate.
+        for (int ftt_shared_i = 0; ftt_shared_i < 4; ++ftt_shared_i) {
+            const float ftt_shared_glu = ftt::to_float(ftt::to_bfloat16(
+                ftt::silu(ftt_shared_gates[ftt_shared_i]) * ftt_shared_ups[ftt_shared_i]));
+            ftt_moe_shared_activated[ftt_shared_base + ftt_shared_i] =
+                ftt::to_float(ftt::to_bfloat16(ftt_shared_glu * ftt_moe_shared_scale));
+        }
+    }
+    }
+{% endif %}
+    FTT_MOE_WORK_DONE(2)
 {{ entry.team_barrier() }}
     FTT_MOE_PHASE_MARK(2)
 
@@ -159,22 +443,108 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     // before the merge covers all slots.  Every worker reads each slot's
     // 2 KB activation row once per slot; Phase C's barrier already published
     // it.
-    for (ftt::dim_t ftt_moe_slot = 0; ftt_moe_slot < {{ call.top_k }}LL; ++ftt_moe_slot) {
+    //
+    // Dynamic form: top_k x (H / chunk_d) routed units plus H / chunk_d
+    // shared units, slot-major, one fetch_add each.  A worker re-prepares the
+    // activated row only when its claimed unit changes slot (units of one
+    // slot are consecutive, so a worker sees each slot about once per call).
+    if (ftt_moe_dynamic) {
+        const ftt::dim_t ftt_moe_per_slot = {{ call.hidden }}LL / ftt_moe_chunk_d;
+        const ftt::dim_t ftt_moe_routed_units = {{ call.top_k }}LL * ftt_moe_per_slot;
+        const ftt::dim_t ftt_moe_units = ftt_moe_routed_units
+{% if call.shared | default(false) %}
+            + ftt_moe_per_slot
+{% endif %}
+            ;
+        ftt::dim_t ftt_moe_prepared_slot = -1;
+        ftt::quantized::prepared_source<float> ftt_moe_down_prepared{};
+        for (ftt::dim_t ftt_moe_unit = ftt_moe_next_d.value.fetch_add(1, std::memory_order_relaxed);
+             ftt_moe_unit < ftt_moe_units;
+             ftt_moe_unit = ftt_moe_next_d.value.fetch_add(1, std::memory_order_relaxed)) {
+            const ftt::dim_t ftt_moe_slot = ftt_moe_unit / ftt_moe_per_slot;
+            const ftt::dim_t ftt_moe_first = (ftt_moe_unit % ftt_moe_per_slot) * ftt_moe_chunk_d;
+            if (ftt_moe_slot < {{ call.top_k }}LL) {
+                if (ftt_moe_slot != ftt_moe_prepared_slot) {
+                    ftt_moe_down_prepared = ftt::quantized::prepare<ftt::quantized::encoding::{{ call.down_weight_encoding.lower() }}>(
+                        ftt_moe_activated[ftt_moe_slot], {{ call.intermediate }}LL);
+                    ftt_moe_prepared_slot = ftt_moe_slot;
+                }
+                const ftt::dim_t ftt_moe_expert = ftt_moe_slots[ftt_moe_slot];
+                const float ftt_moe_score = ftt_moe_scores[ftt_moe_slot];
+                FTT_NO_UNROLL
+                for (ftt::dim_t ftt_moe_h = ftt_moe_first; ftt_moe_h < ftt_moe_first + ftt_moe_chunk_d;
+                     ftt_moe_h += 4) {
+                    ftt::quantized::prefetch_bytes(ftt_moe_down_row(ftt_moe_expert, ftt_moe_h) + 4096LL);
+                    float ftt_moe_downs[4];
+                    ftt::quantized::dot_rows<ftt::quantized::encoding::{{ call.down_weight_encoding.lower() }}>(
+                        ftt_moe_down_prepared, ftt_moe_down_row(ftt_moe_expert, ftt_moe_h),
+                        {{ call.down_row_bytes }}LL, {{ call.intermediate }}LL, ftt_moe_downs);
+                    for (int ftt_moe_i = 0; ftt_moe_i < 4; ++ftt_moe_i)
+                        ftt_moe_partial[ftt_moe_slot][ftt_moe_h + ftt_moe_i] = ftt_moe_score * ftt_moe_downs[ftt_moe_i];
+                }
+            }
+{% if call.shared | default(false) %}
+            else {
+                if (ftt_moe_slot != ftt_moe_prepared_slot) {
+                    ftt_moe_down_prepared = ftt::quantized::prepare<ftt::quantized::encoding::{{ call.shared_down_weight_encoding.lower() }}>(
+                        ftt_moe_shared_activated, {{ call.shared_intermediate }}LL);
+                    ftt_moe_prepared_slot = ftt_moe_slot;
+                }
+                FTT_NO_UNROLL
+                for (ftt::dim_t ftt_shared_h = ftt_moe_first; ftt_shared_h < ftt_moe_first + ftt_moe_chunk_d;
+                     ftt_shared_h += 4) {
+                    ftt::quantized::prefetch_bytes(ftt_shared_down + ftt_shared_h * {{ call.shared_down_row_bytes }}LL + 4096LL);
+                    float ftt_shared_downs[4];
+                    ftt::quantized::dot_rows<ftt::quantized::encoding::{{ call.shared_down_weight_encoding.lower() }}>(
+                        ftt_moe_down_prepared, ftt_shared_down + ftt_shared_h * {{ call.shared_down_row_bytes }}LL,
+                        {{ call.shared_down_row_bytes }}LL, {{ call.shared_intermediate }}LL, ftt_shared_downs);
+                    for (int ftt_shared_i = 0; ftt_shared_i < 4; ++ftt_shared_i)
+                        ftt_moe_shared_out[ftt_shared_h + ftt_shared_i] =
+                            ftt::to_float(ftt::to_bfloat16(ftt_shared_downs[ftt_shared_i]));
+                }
+            }
+{% endif %}
+        }
+    }
+    // (Slot-local workers already produced their slots' partials in Phase C.)
+    for (ftt::dim_t ftt_moe_slot = 0; !ftt_moe_dynamic && !ftt_moe_slot_local && ftt_moe_slot < {{ call.top_k }}LL;
+         ++ftt_moe_slot) {
         const ftt::dim_t ftt_moe_expert = ftt_moe_slots[ftt_moe_slot];
         const float ftt_moe_score = ftt_moe_scores[ftt_moe_slot];
         const auto ftt_moe_slot_prepared = ftt::quantized::prepare<ftt::quantized::encoding::{{ call.down_weight_encoding.lower() }}>(
             ftt_moe_activated[ftt_moe_slot], {{ call.intermediate }}LL);
 {{ entry.static_loop("local_hidden_group", call.hidden_groups) }}
+        ftt::quantized::prefetch_bytes(ftt_moe_down_row(ftt_moe_expert, local_hidden_group * 4) + 4096LL);
         float ftt_moe_downs[4];
         ftt::quantized::dot_rows<ftt::quantized::encoding::{{ call.down_weight_encoding.lower() }}>(
-            ftt_moe_slot_prepared,
-            ftt_down + (ftt_moe_expert * {{ call.hidden }} + local_hidden_group * 4) * {{ call.down_row_bytes }}LL,
+            ftt_moe_slot_prepared, ftt_moe_down_row(ftt_moe_expert, local_hidden_group * 4),
             {{ call.down_row_bytes }}LL, {{ call.intermediate }}LL, ftt_moe_downs);
         for (int ftt_moe_i = 0; ftt_moe_i < 4; ++ftt_moe_i)
             ftt_moe_partial[ftt_moe_slot][local_hidden_group * 4 + ftt_moe_i] =
                 ftt_moe_score * ftt_moe_downs[ftt_moe_i];
     }
     }
+{% if call.shared | default(false) %}
+    // The shared expert's down projection as the last slot, rounded to BF16
+    // as the unfused down projection published it (dynamic form: above).
+    if (!ftt_moe_dynamic) {
+        const auto ftt_shared_down_prepared = ftt::quantized::prepare<ftt::quantized::encoding::{{ call.shared_down_weight_encoding.lower() }}>(
+            ftt_moe_shared_activated, {{ call.shared_intermediate }}LL);
+{{ entry.static_loop("local_shared_hidden_group", call.hidden_groups) }}
+        ftt::quantized::prefetch_bytes(
+            ftt_shared_down + local_shared_hidden_group * 4 * {{ call.shared_down_row_bytes }}LL + 4096LL);
+        float ftt_shared_downs[4];
+        ftt::quantized::dot_rows<ftt::quantized::encoding::{{ call.shared_down_weight_encoding.lower() }}>(
+            ftt_shared_down_prepared,
+            ftt_shared_down + local_shared_hidden_group * 4 * {{ call.shared_down_row_bytes }}LL,
+            {{ call.shared_down_row_bytes }}LL, {{ call.shared_intermediate }}LL, ftt_shared_downs);
+        for (int ftt_shared_i = 0; ftt_shared_i < 4; ++ftt_shared_i)
+            ftt_moe_shared_out[local_shared_hidden_group * 4 + ftt_shared_i] =
+                ftt::to_float(ftt::to_bfloat16(ftt_shared_downs[ftt_shared_i]));
+    }
+    }
+{% endif %}
+    FTT_MOE_WORK_DONE(3)
 {{ entry.team_barrier() }}
     FTT_MOE_PHASE_MARK(3)
 {{ entry.strided_loop("local_hidden", call.hidden) }} {
@@ -182,9 +552,35 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         for (ftt::dim_t ftt_moe_slot = 0; ftt_moe_slot < {{ call.top_k }}LL; ++ftt_moe_slot) {
             ftt_moe_output += ftt_moe_partial[ftt_moe_slot][local_hidden];
         }
+{% if call.shared | default(false) %}
+        // routed (BF16) + shared (BF16), rounded once more: the unfused add.
+        ftt_moe_output = ftt::to_float(ftt::to_bfloat16(ftt_moe_output)) + ftt_moe_shared_out[local_hidden];
+{% endif %}
         ftt_result[{{ call.destination_offset | cppexpr }} + local_hidden] = ftt::store_as(ftt_result, ftt_moe_output);
     }
+    FTT_MOE_WORK_DONE(4)
     FTT_MOE_PHASE_MARK(4)
+    if (ftt_phase_any_on && ftt_phase_trace_launches > 0 && ftt_thread < 32) {
+        std::fprintf(stderr, "[ftt-moe-w] %s launch=%d w=%d cpu=%d A=%.3f B=%.3f C=%.3f D=%.3f M=%.3f "
+                     "busyA=%.3f busyB=%.3f busyC=%.3f busyD=%.3f busyM=%.3f\n",
+                     "{{ call.symbol }}", ftt_phase_worker_launch, ftt_thread, FTT_MOE_TRACE_CPU(),
+                     ftt_phase_worker_seconds[ftt_thread][0] * 1e3,
+                     ftt_phase_worker_seconds[ftt_thread][1] * 1e3,
+                     ftt_phase_worker_seconds[ftt_thread][2] * 1e3,
+                     ftt_phase_worker_seconds[ftt_thread][3] * 1e3,
+                     ftt_phase_worker_seconds[ftt_thread][4] * 1e3,
+                     ftt_phase_worker_busy[ftt_thread][0] * 1e3,
+                     ftt_phase_worker_busy[ftt_thread][1] * 1e3,
+                     ftt_phase_worker_busy[ftt_thread][2] * 1e3,
+                     ftt_phase_worker_busy[ftt_thread][3] * 1e3,
+                     ftt_phase_worker_busy[ftt_thread][4] * 1e3);
+        for (int ftt_phase_p = 0; ftt_phase_p < 5; ++ftt_phase_p) {
+            ftt_phase_worker_seconds[ftt_thread][ftt_phase_p] = 0.0;
+            ftt_phase_worker_busy[ftt_thread][ftt_phase_p] = 0.0;
+        }
+        ++ftt_phase_worker_launch;
+    }
+#undef FTT_MOE_WORK_DONE
 #undef FTT_MOE_PHASE_MARK
 }
 {% endif %}

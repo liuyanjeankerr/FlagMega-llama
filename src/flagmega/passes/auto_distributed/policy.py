@@ -160,6 +160,8 @@ class FttDistributionPolicy:
                     "nn.mla_projection",
                     "nn.staged_routing",
                     "nn.quantized_moe_decode",
+                    "nn.quantized_moe_shared_decode",
+                    "nn.quantized_moe_packed_shared_decode",
                     "nn.delta_rule_coefficients",
                     "nn.delta_rule_log_prefix",
                     "nn.delta_rule_block_update",

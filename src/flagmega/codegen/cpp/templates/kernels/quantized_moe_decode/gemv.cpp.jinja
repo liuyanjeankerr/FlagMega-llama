@@ -18,6 +18,9 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     __shared__ float ftt_moe_scores[{{ call.top_k }}];
     __shared__ ftt::dim_t ftt_moe_slots[{{ call.top_k }}];
     __shared__ float ftt_moe_activated[{{ call.top_k }}][{{ call.intermediate }}];
+{% if call.shared | default(false) %}
+#error "quantized_moe_decode: the fused shared expert is implemented only for the cpu_worker platform"
+{% endif %}
 
     // Phase A: router logits, one expert row per strided iteration.
 {{ entry.strided_loop("local_expert", call.experts) }} {
