@@ -26,6 +26,24 @@
 #endif
 #endif
 
+// The artifact's rdata lives in a 19 GiB file mapping, so a 2 MiB page stride
+// never forms and every 4 KiB page costs a TLB walk that the hardware
+// prefetcher cannot trigger ahead of use. Board measurement (2026-12-01,
+// O6N): the same MoE access pattern streams at ~41 GB/s from anonymous THP
+// memory but only ~25 GB/s from a file mapping; one prefetch issued ~8 KiB
+// ahead recovers the full 41 GB/s. The walks are issued every 1 KiB of row
+// progress, far ahead of the 4 KiB boundaries; PRFM faults are ignored by
+// the architecture, so overshooting a row end is safe.
+#if defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(FTT_DEVICE_PASS)
+#define FTT_CPU_PREFETCH 1
+#ifndef FTT_CPU_PREFETCH_BYTES
+#define FTT_CPU_PREFETCH_BYTES 8192
+#endif
+#define FTT_PF(addr) __builtin_prefetch((addr), 0, 1)
+#else
+#define FTT_PF(addr) ((void)0)
+#endif
+
 // Native GGML super-blocks remain bytes in the checkpoint and runtime ABI.
 // Read little-endian fields explicitly: rows are only two-byte aligned and
 // this implementation also serves host-side numerical regression tests.
@@ -983,6 +1001,14 @@ FTT_DEVICE_INLINE void dot_rows_f32(const float *rows, dim_t row_stride, dim_t k
             out[r] += value * rows[r * row_stride + feature];
     }
 }
+
+// Stream prefetch for the weight-row loops the kernels render: the artifact's
+// rdata is a file mapping (no huge pages), so the first touch of every 4 KiB
+// page pays a TLB walk that a weight stream must overlap with compute. The
+// weight templates issue this a few KiB ahead of the row being computed; a
+// row call itself is far too short to hide the walk, so the prefetch has to
+// be issued from the row-group loop, not from inside dot().
+FTT_DEVICE_INLINE void prefetch_bytes(const void *address) { FTT_PF(address); }
 
 } // namespace quantized
 } // namespace ftt
