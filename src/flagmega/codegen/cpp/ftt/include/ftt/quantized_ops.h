@@ -605,7 +605,7 @@ FTT_DEVICE_INLINE prepared_source<T> quantize_row(const T *source, dim_t k) {
 
 // Row `slot` of a multi-row call (prefill): its own storage, so `rows` prepared activations coexist; each row is
 // quantized exactly as quantize_row quantizes it (a prefill row computes what the decode step of its token does).
-template <class T>
+template <int Pool, class T>
 FTT_DEVICE_INLINE prepared_source<T> quantize_row_slot(const T *source, dim_t k, dim_t slot, dim_t rows) {
     thread_local std::vector<signed char> values;
     thread_local std::vector<float> scales;
@@ -944,6 +944,80 @@ inline void dot_rows_int8(const signed char *values, const float *scales, const 
     }
 }
 
+// R weight rows (one stride) against NT prepared activations (prefill token rows): each weight block is decoded
+// once and applied to every activation. Per (row, activation) the block order, the int32 products, the scale
+// multiply, the two per-lane fp32 accumulators (block b into sums[b % 2]) and the final reduce are exactly
+// dot_int8_products's, so every result is bit-identical to dot() of that pair alone.
+template <encoding Format, int R, int NT, bool Sdot>
+FTT_TARGET_DOTPROD
+FTT_DEVICE_INLINE void dot_tile_products(const signed char *const *values, const float *const *scales,
+                                         const int32_t *const *block_sums, const unsigned char *rows,
+                                         dim_t row_stride, dim_t k, float *out) {
+    static_assert(Format == encoding::q4_0 || Format == encoding::q4_1 || Format == encoding::q5_0
+                  || Format == encoding::q8_0, "dot_tile serves the 32-element int8 block formats");
+    float32x4_t sums[R][NT][2];
+    for (int r = 0; r < R; ++r)
+        for (int t = 0; t < NT; ++t)
+            sums[r][t][0] = sums[r][t][1] = vdupq_n_f32(0.0f);
+    const dim_t blocks = k / 32;
+    for (dim_t b = 0; b < blocks; ++b) {
+        int8x16_t codes_low[R], codes_high[R];
+        float32x4_t d[R];
+        float32x4_t m[R];
+        for (int r = 0; r < R; ++r) {
+            const unsigned char *block = rows + r * row_stride + b * block_bytes<Format>();
+            if constexpr (Format == encoding::q4_0 || Format == encoding::q4_1) {
+                constexpr int header = Format == encoding::q4_0 ? 2 : 4;
+                const int8x16_t offset = vdupq_n_s8(Format == encoding::q4_1 ? 0 : 8);
+                const uint8x16_t packed = vld1q_u8(block + header);
+                codes_low[r] = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(packed, vdupq_n_u8(15))), offset);
+                codes_high[r] = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(packed, 4)), offset);
+                if constexpr (Format == encoding::q4_1)
+                    m[r] = vcvt_f32_f16(vld1_dup_f16(reinterpret_cast<const __fp16 *>(block + 2)));
+            } else if constexpr (Format == encoding::q8_0) {
+                codes_low[r] = vld1q_s8(reinterpret_cast<const signed char *>(block + 2));
+                codes_high[r] = vld1q_s8(reinterpret_cast<const signed char *>(block + 18));
+            } else {
+                const uint8x16_t high_low = q5_high_bits(block + 2, 0);
+                const uint8x16_t high_high = q5_high_bits(block + 2, 1);
+                const uint8x16_t packed = vld1q_u8(block + 6);
+                codes_low[r] = vsubq_s8(vreinterpretq_s8_u8(vaddq_u8(
+                    vandq_u8(packed, vdupq_n_u8(15)), vshlq_n_u8(high_low, 4))), vdupq_n_s8(16));
+                codes_high[r] = vsubq_s8(vreinterpretq_s8_u8(vaddq_u8(
+                    vshrq_n_u8(packed, 4), vshlq_n_u8(high_high, 4))), vdupq_n_s8(16));
+            }
+            d[r] = vcvt_f32_f16(vld1_dup_f16(reinterpret_cast<const __fp16 *>(block)));
+        }
+        const int slot = static_cast<int>(b & 1);
+        for (int t = 0; t < NT; ++t) {
+            const int8x16_t first = vld1q_s8(values[t] + b * 32);
+            const int8x16_t second = vld1q_s8(values[t] + b * 32 + 16);
+            const float scale = scales[t][b];
+            for (int r = 0; r < R; ++r) {
+                int32x4_t products = neon_product<Sdot>(vdupq_n_s32(0), codes_low[r], first);
+                products = neon_product<Sdot>(products, codes_high[r], second);
+                const float32x4_t weight = vmulq_n_f32(d[r], scale);
+                sums[r][t][slot] = vfmaq_f32(sums[r][t][slot], vcvtq_f32_s32(products), weight);
+                if constexpr (Format == encoding::q4_1) {
+                    const float32x4_t bias = vmulq_n_f32(m[r], scale);
+                    const float32x4_t value = vcvtq_f32_s32(vsetq_lane_s32(block_sums[t][b], vdupq_n_s32(0), 0));
+                    sums[r][t][slot] = vfmaq_f32(sums[r][t][slot], value, bias);
+                }
+            }
+        }
+    }
+    for (int r = 0; r < R; ++r)
+        for (int t = 0; t < NT; ++t)
+            out[r * NT + t] = vaddvq_f32(sums[r][t][0]) + vaddvq_f32(sums[r][t][1]);
+}
+
+template <encoding Format, int R, int NT>
+FTT_TARGET_DOTPROD
+void dot_tile_sdot(const signed char *const *values, const float *const *scales, const int32_t *const *block_sums,
+                   const unsigned char *rows, dim_t row_stride, dim_t k, float *out) {
+    dot_tile_products<Format, R, NT, true>(values, scales, block_sums, rows, row_stride, k, out);
+}
+
 } // namespace detail
 #endif
 
@@ -962,15 +1036,16 @@ FTT_DEVICE_INLINE prepared_source<T> prepare(const T *source, dim_t k) {
     return {source, nullptr, nullptr, nullptr, nullptr};
 }
 
-// prepare() for row `slot` of a `rows`-row call: every slot keeps its own quantized copy.
-template <encoding Format, class T>
+// prepare() for row `slot` of a `rows`-row call: every slot keeps its own quantized copy. Pool selects separate
+// storage, so prepared rows of different lengths (or of different uses in one kernel) never share it.
+template <encoding Format, int Pool = 0, class T>
 FTT_DEVICE_INLINE prepared_source<T> prepare_slot(const T *source, dim_t k, dim_t slot, dim_t rows) {
 #if defined(FTT_QUANTIZED_INT8)
     if constexpr ((Format == encoding::q4_0 || Format == encoding::q4_1 || Format == encoding::q5_0
                    || Format == encoding::q8_0 || Format == encoding::q6_k)
                   && detail::neon_source<T>::supported) {
         if (k > 0 && k % 32 == 0)
-            return detail::quantize_row_slot(source, k, slot, rows);
+            return detail::quantize_row_slot<Pool>(source, k, slot, rows);
     }
 #endif
     (void)slot;
@@ -1044,6 +1119,53 @@ FTT_DEVICE_INLINE void dot_rows_f32(const float *rows, dim_t row_stride, dim_t k
         const float value = to_float(source[feature]);
         for (int r = 0; r < R; ++r)
             out[r] += value * rows[r * row_stride + feature];
+    }
+}
+
+// out[r * nt + t] = dot(*prepared[t], rows + r * row_stride, k) for nt <= 8 token rows, bit for bit, every weight
+// block decoded once for all of them (prefill). Formats without the tile path, or an activation that was not
+// quantized, take the per-pair dot().
+template <encoding Format, int R, int NT, class T>
+FTT_DEVICE_INLINE void dot_tile_fixed(const prepared_source<T> *const *prepared, const unsigned char *rows,
+                                      dim_t row_stride, dim_t k, float *out) {
+#if defined(FTT_QUANTIZED_INT8)
+    if constexpr (Format == encoding::q4_0 || Format == encoding::q4_1 || Format == encoding::q5_0
+                  || Format == encoding::q8_0) {
+        bool quantized = k % 32 == 0;
+        for (int t = 0; t < NT; ++t)
+            quantized = quantized && prepared[t]->values != nullptr;
+        static const bool sdot = detail::sdot_available();
+        if (quantized && sdot) {
+            const signed char *values[NT];
+            const float *scales[NT];
+            const int32_t *block_sums[NT];
+            for (int t = 0; t < NT; ++t) {
+                values[t] = prepared[t]->values;
+                scales[t] = prepared[t]->scales;
+                block_sums[t] = prepared[t]->block_sums;
+            }
+            detail::dot_tile_sdot<Format, R, NT>(values, scales, block_sums, rows, row_stride, k, out);
+            return;
+        }
+    }
+#endif
+    for (int r = 0; r < R; ++r)
+        for (int t = 0; t < NT; ++t)
+            out[r * NT + t] = dot<Format>(*prepared[t], rows + r * row_stride, k);
+}
+
+template <encoding Format, int R, class T>
+FTT_DEVICE_INLINE void dot_tile(const prepared_source<T> *const *prepared, int nt, const unsigned char *rows,
+                                dim_t row_stride, dim_t k, float *out) {
+    switch (nt) {
+    case 1: dot_tile_fixed<Format, R, 1>(prepared, rows, row_stride, k, out); return;
+    case 2: dot_tile_fixed<Format, R, 2>(prepared, rows, row_stride, k, out); return;
+    case 3: dot_tile_fixed<Format, R, 3>(prepared, rows, row_stride, k, out); return;
+    case 4: dot_tile_fixed<Format, R, 4>(prepared, rows, row_stride, k, out); return;
+    case 5: dot_tile_fixed<Format, R, 5>(prepared, rows, row_stride, k, out); return;
+    case 6: dot_tile_fixed<Format, R, 6>(prepared, rows, row_stride, k, out); return;
+    case 7: dot_tile_fixed<Format, R, 7>(prepared, rows, row_stride, k, out); return;
+    default: dot_tile_fixed<Format, R, 8>(prepared, rows, row_stride, k, out); return;
     }
 }
 

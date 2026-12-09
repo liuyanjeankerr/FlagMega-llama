@@ -149,6 +149,29 @@ def fullrun(out, tokens, decode_dir, chunks):
     return 0
 
 
+def profile(out, tokens, chunks):
+    """Per-site time of prefill-N calls (FTT_CPU_SITE_PROFILE=1 must be set before the library loads)."""
+    import ctypes
+    os.environ["FLAGMEGA_RDATA_ANON_THP"] = "1"
+    rt, b = load_runtime(out / f"prefill{tokens}")
+    ids = torch.randint(100, 150000, (tokens * chunks,), generator=torch.Generator().manual_seed(11)).tolist()
+    qsl, slots = b["paged_state.query_start_loc"], b["paged_state.slot_mapping"]
+    for c in range(chunks):
+        base = c * tokens
+        b["input_ids"].copy_(torch.tensor(ids[base:base + tokens], dtype=b["input_ids"].dtype).reshape(b["input_ids"].shape))
+        qsl[0], qsl[-1] = 0, tokens
+        b["paged_state.seq_lens"].fill_(base)
+        slots.copy_((torch.arange(slots.numel()) + base).to(slots.dtype).reshape(slots.shape))
+        if c == 0:
+            rt._prepare_bound(b)
+        started = time.time()
+        rt._launch_bound(b)
+        print(f"chunk {c}: {time.time() - started:.3f}s", flush=True)
+    lib = ctypes.CDLL(str(next((out / f"prefill{tokens}" / "artifact").glob("*.so"))))
+    lib.flagmega_cpu_site_profile_dump()
+    return 0
+
+
 def make_bindings(runtime):
     from flagmega.runtime.module import _allocate_tensor
     module = runtime.ir_module
@@ -236,7 +259,7 @@ def run(out, tokens, layer):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("stage", choices=("import", "compile", "run", "inventory", "fullrun"))
+    ap.add_argument("stage", choices=("import", "compile", "run", "inventory", "fullrun", "profile"))
     ap.add_argument("--decode-artifact", default=str(Path.home() / "q4_0-real/w35b-a3b-dyn"))
     ap.add_argument("--chunks", type=int, default=1, help="fullrun: prefill chunks of N tokens in a row")
     ap.add_argument("out")
@@ -250,6 +273,8 @@ def main():
         return 0
     if args.stage == "inventory":
         return inventory(out, args.layer, args.tokens)
+    if args.stage == "profile":
+        return profile(out, args.tokens, args.chunks)
     if args.stage == "fullrun":
         return fullrun(out, args.tokens, Path(args.decode_artifact), args.chunks)
     status = 0

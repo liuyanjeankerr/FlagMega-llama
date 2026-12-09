@@ -1,4 +1,5 @@
 // flagmega-kernel: block_fp8/simt platform=cpu_worker
+#include <algorithm>
 #include <ftt/quantized_ops.h>
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 {% for call in render_calls %}
@@ -38,11 +39,19 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         const auto *row = reinterpret_cast<const unsigned char *>(ftt_weight)
             + ({{ call.weight_row_offset | cppexpr }});
         ftt::quantized::prefetch_bytes(row + 4096LL);
-        for (ftt::dim_t bfp_m = 0; bfp_m < {{ call.local_m_capacity }}LL; ++bfp_m) {
-            const ftt::dim_t bfp_local_m = bfp_m;
-            const float accumulator = ftt::quantized::dot<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
-                ftt_prepared[bfp_m], row, {{ call.k }}LL);
-            ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, accumulator);
+        // up to 8 token rows per pass: each weight block is decoded once for all of them (same results as dot())
+        for (ftt::dim_t bfp_m0 = 0; bfp_m0 < {{ call.local_m_capacity }}LL; bfp_m0 += 8) {
+            const int bfp_nt = static_cast<int>(std::min<ftt::dim_t>(8, {{ call.local_m_capacity }}LL - bfp_m0));
+            const ftt_prepared_t *bfp_tile[8];
+            for (int bfp_i = 0; bfp_i < bfp_nt; ++bfp_i)
+                bfp_tile[bfp_i] = &ftt_prepared[bfp_m0 + bfp_i];
+            float bfp_out[8];
+            ftt::quantized::dot_tile<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}, 1>(
+                bfp_tile, bfp_nt, row, 0, {{ call.k }}LL, bfp_out);
+            for (int bfp_i = 0; bfp_i < bfp_nt; ++bfp_i) {
+                const ftt::dim_t bfp_local_m = bfp_m0 + bfp_i;
+                ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, bfp_out[bfp_i]);
+            }
         }
     }
 {% endif %}
