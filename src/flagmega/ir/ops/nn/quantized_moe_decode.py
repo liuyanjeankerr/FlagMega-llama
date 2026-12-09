@@ -77,8 +77,8 @@ class QuantizedMoeDecode(OpDefinition):
         gate = tensor_of(cls.gate_weight.type_of(inputs))
         up = tensor_of(cls.up_weight.type_of(inputs))
         down = tensor_of(cls.down_weight.type_of(inputs))
-        if value.shape[0].fixed_value != 1:
-            raise IRSchemaError("QuantizedMoeDecode serves decode-1 and requires exactly one token row.")
+        if value.shape[0].fixed_value < 1:
+            raise IRSchemaError("QuantizedMoeDecode needs at least one token row (decode: 1, prefill: N, each routed independently).")
         experts = gate.shape[0].fixed_value
         if (up.shape[0].fixed_value != experts or down.shape[0].fixed_value != experts
                 or router.shape[0].fixed_value != experts):
@@ -100,7 +100,7 @@ class QuantizedMoeDecode(OpDefinition):
             raise IRSchemaError("QuantizedMoeDecode expert encodings must match their bank widths.")
         if attrs["top_k"] > experts:
             raise IRSchemaError("QuantizedMoeDecode top_k cannot exceed the expert bank.")
-        result = tensor_type(value.dtype, (1, hidden))
+        result = tensor_type(value.dtype, (value.shape[0].fixed_value, hidden))
         operand_types = (
             value_type, cls.router_weight.type_of(inputs), cls.gate_weight.type_of(inputs),
             cls.up_weight.type_of(inputs), cls.down_weight.type_of(inputs),
@@ -320,8 +320,8 @@ class QuantizedMoePackedSharedDecode(OpDefinition):
         value = tensor_of(value_type)
         router = tensor_of(cls.router_weight.type_of(inputs))
         bank = tensor_of(cls.expert_bank.type_of(inputs))
-        if value.shape[0].fixed_value != 1:
-            raise IRSchemaError("QuantizedMoePackedSharedDecode serves decode-1 and requires exactly one token row.")
+        if value.shape[0].fixed_value < 1:
+            raise IRSchemaError("QuantizedMoePackedSharedDecode needs at least one token row (decode: 1, prefill: N, each routed independently).")
         hidden = value.shape[1].fixed_value
         intermediate = attrs["intermediate_size"]
         if router.dtype != DType.FLOAT32 or router.shape[1].fixed_value != hidden:
@@ -354,7 +354,7 @@ class QuantizedMoePackedSharedDecode(OpDefinition):
             raise IRSchemaError("QuantizedMoePackedSharedDecode shared down must map shared intermediate to hidden.")
         if gate_row.dtype != DType.BFLOAT16 or tuple(dim.fixed_value for dim in gate_row.shape) != (1, hidden):
             raise IRSchemaError("QuantizedMoePackedSharedDecode shared gate row must be BF16 [1, hidden].")
-        result = tensor_type(value.dtype, (1, hidden))
+        result = tensor_type(value.dtype, (value.shape[0].fixed_value, hidden))
         operand_types = tuple(parameter.type_of(inputs) for parameter in (
             cls.value, cls.router_weight, cls.expert_bank, cls.shared_gate_weight, cls.shared_up_weight,
             cls.shared_down_weight, cls.shared_gate_row))
@@ -414,14 +414,17 @@ def quantized_moe_decode(*, value, router_weight, gate_weight, up_weight, down_w
     gate_bank = _decode_bank(gate_weight, attrs["gate_weight_encoding"], torch)
     up_bank = _decode_bank(up_weight, attrs["up_weight_encoding"], torch)
     down_bank = _decode_bank(down_weight, attrs["down_weight_encoding"], torch)
-    output = torch.zeros((1, down_bank.shape[1]), dtype=torch.float32)
-    for slot in range(top_k):
-        expert = int(ids[0, slot])
-        gate = torch.matmul(wide, gate_bank[expert].transpose(0, 1))
-        up = torch.matmul(wide, up_bank[expert].transpose(0, 1))
-        activated = torch.nn.functional.silu(gate) * up
-        projection = torch.matmul(activated, down_bank[expert].transpose(0, 1))
-        output = output + float(scores[0, slot]) * projection
+    # each token row routes independently (decode: one row, prefill: N rows)
+    output = torch.zeros((wide.shape[0], down_bank.shape[1]), dtype=torch.float32)
+    for row in range(wide.shape[0]):
+        token = wide[row:row + 1]
+        for slot in range(top_k):
+            expert = int(ids[row, slot])
+            gate = torch.matmul(token, gate_bank[expert].transpose(0, 1))
+            up = torch.matmul(token, up_bank[expert].transpose(0, 1))
+            activated = torch.nn.functional.silu(gate) * up
+            projection = torch.matmul(activated, down_bank[expert].transpose(0, 1))
+            output[row:row + 1] = output[row:row + 1] + float(scores[row, slot]) * projection
     return output.to(value.dtype)
 
 

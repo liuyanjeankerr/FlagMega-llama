@@ -1007,6 +1007,10 @@ def _require_complete_active_k_rows(weight_abi: Mapping[str, object], owner: str
                 f"weight; owner {coordinates} holds {k_extent} of {row_bytes} bytes.")
 
 
+def encoding_of(raw) -> str | None:
+    return raw.get("semantic_attrs", {}).get("weight_encoding")
+
+
 def _block_fp8_call(raw) -> dict[str, object]:
     value = _buffer(raw, "inputs", "value")
     weight = _buffer(raw, "inputs", "weight")
@@ -1031,6 +1035,12 @@ def _block_fp8_call(raw) -> dict[str, object]:
     local_names = _scoped_local_names(raw, _BLOCK_FP8_LOCALS)
     local_n = local_names["local_n_offsets"]
     local_m = prod(result_local[:-1], start=1)
+    # A native-GGUF multi-row call (a CPU prefill chunk) may carry any number of
+    # token rows; the cpu_worker template quantizes each row once and applies
+    # every weight row it reads to all of them, naming its row loop bfp_local_m.
+    native_rows = local_m != 1 and encoding_of(raw) is not None
+    if native_rows:
+        local_names = {**local_names, "linear_row": "bfp_local_m"}
     # The decode GEMV replays one owner-local row at a time: row r reads its own
     # activation row and walks K in the same order a single-row decode call
     # does. The SIMT template owns that row loop, so only it may accept M>1;
@@ -1041,7 +1051,7 @@ def _block_fp8_call(raw) -> dict[str, object]:
             f"TIR block-FP8 {raw.get('variant')!r} variant requires exactly one "
             f"owner-local row; got {local_m}."
         )
-    if local_m > _MAX_OWNER_LOCAL_ROWS:
+    if local_m > _MAX_OWNER_LOCAL_ROWS and not native_rows:
         raise CodegenError(
             "TIR block-FP8 supports at most "
             f"{_MAX_OWNER_LOCAL_ROWS} owner-local rows; got {local_m}."
@@ -1133,6 +1143,7 @@ def _block_fp8_call(raw) -> dict[str, object]:
         ),
         "local_m": local_m,
         "local_names": local_names,
+        "local_m_capacity": local_m,
         "weight": _pointer(weight),
         "scale": _pointer(scale),
         "result": _pointer(result),
@@ -1409,8 +1420,11 @@ def _quantized_moe_decode_call(raw) -> dict[str, object]:
         )
     value_shape = _static_shape(value["abi"], "logical_shape")
     result_local = _static_shape(result["abi"], "local_capacity_shape")
-    if len(value_shape) != 2 or value_shape[0] != 1 or len(result_local) != 2:
-        raise CodegenError("TIR QuantizedMoeDecode requires one decode-1 GEMV row.")
+    if len(value_shape) != 2 or value_shape[0] < 1 or len(result_local) != 2:
+        raise CodegenError("TIR QuantizedMoeDecode requires rank-two token rows.")
+    # several rows (a prefill chunk) run the decode body once per row; rows must be contiguous hidden vectors
+    if value_shape[0] != 1 and not all(_moe_contiguous_strides(b["abi"]) for b in (value, result)):
+        raise CodegenError("TIR QuantizedMoeDecode multi-row calls need row-contiguous activations and results.")
     if value["abi"]["scalar_dtype"] != "bfloat16" or int(value["abi"].get("scalar_lane_count", 1)) != 1:
         raise CodegenError("TIR QuantizedMoeDecode requires scalar BF16 activations.")
     router_shape = _static_shape(router["abi"], "logical_shape")
@@ -1459,6 +1473,7 @@ def _quantized_moe_decode_call(raw) -> dict[str, object]:
         "intermediate": intermediate,
         "top_k": top_k,
         "hidden": hidden,
+        "rows": value_shape[0],
         "gate_row_bytes": gate_row_bytes,
         "down_row_bytes": down_row_bytes,
         "router_groups": experts // 4,
@@ -1492,8 +1507,11 @@ def _quantized_moe_packed_decode_call(raw) -> dict[str, object]:
         raise CodegenError(f"Unsupported native GGUF MoE encodings {gate_encoding!r}/{down_encoding!r}.")
     value_shape = _static_shape(value["abi"], "logical_shape")
     result_local = _static_shape(result["abi"], "local_capacity_shape")
-    if len(value_shape) != 2 or value_shape[0] != 1 or len(result_local) != 2:
-        raise CodegenError("TIR QuantizedMoePackedSharedDecode requires one decode-1 GEMV row.")
+    if len(value_shape) != 2 or value_shape[0] < 1 or len(result_local) != 2:
+        raise CodegenError("TIR QuantizedMoePackedSharedDecode requires rank-two token rows.")
+    # several rows (a prefill chunk) run the decode body once per row; rows must be contiguous hidden vectors
+    if value_shape[0] != 1 and not all(_moe_contiguous_strides(b["abi"]) for b in (value, result)):
+        raise CodegenError("TIR QuantizedMoePackedSharedDecode multi-row calls need row-contiguous activations and results.")
     if value["abi"]["scalar_dtype"] != "bfloat16" or int(value["abi"].get("scalar_lane_count", 1)) != 1:
         raise CodegenError("TIR QuantizedMoePackedSharedDecode requires scalar BF16 activations.")
     hidden = value_shape[1]
@@ -1526,6 +1544,7 @@ def _quantized_moe_packed_decode_call(raw) -> dict[str, object]:
         "intermediate": intermediate,
         "top_k": top_k,
         "hidden": hidden,
+        "rows": value_shape[0],
         "gate_row_bytes": gate_row_bytes,
         "down_row_bytes": down_row_bytes,
         "down_offset": down_offset,
@@ -2871,9 +2890,6 @@ def _gdn_recurrent_call(raw) -> dict[str, object]:
         "norm_weight": _pointer(norm_weight),
         "result": _pointer(result),
         "core_scratch": _pointer(scratch),
-        "local_m": local_m,
-        "z_offset": emit_local_scalar_offset(z["abi"], (*rows, local_value)),
-        "result_offset": emit_local_scalar_offset(result_abi, (*rows, local_value)),
         "local_capacity": local_shape[-1],
         "active_values": emit_active_extent(result_abi, 1),
         "global_value": global_value,

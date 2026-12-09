@@ -9,6 +9,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     auto *const ftt_source = {{ call.value | cppexpr }};
     auto *const ftt_weight = {{ call.weight | cppexpr }};
     auto *const ftt_result = {{ call.result | cppexpr }};
+{% if call.local_m_capacity | default(1) == 1 %}
     const auto ftt_prepared = ftt::quantized::prepare<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
         ftt_source, {{ call.k }}LL);
 {{ entry.static_loop("local_n_offsets", call.local_n_capacity) }} {
@@ -20,6 +21,31 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             ftt_prepared, row, {{ call.k }}LL);
         ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, accumulator);
     }
+{% else %}
+    // {{ call.local_m_capacity }} token rows: each activation row is quantized once (as its decode step would), then
+    // every weight row this worker owns is read once and applied to all of them.
+    (void)ftt_source;
+    using ftt_prepared_t = decltype(ftt::quantized::prepare_slot<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+        ftt_source, {{ call.k }}LL, 0, 1));
+    ftt_prepared_t ftt_prepared[{{ call.local_m_capacity }}];
+    for (ftt::dim_t bfp_local_m = 0; bfp_local_m < {{ call.local_m_capacity }}LL; ++bfp_local_m) {
+        ftt_prepared[bfp_local_m] = ftt::quantized::prepare_slot<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+            {{ call.value_row | cppexpr }}, {{ call.k }}LL, bfp_local_m, {{ call.local_m_capacity }}LL);
+    }
+{{ entry.static_loop("local_n_offsets", call.local_n_capacity) }} {
+        const ftt::dim_t bfp_local_m = 0;
+        if (!({{ call.n_mask | cppexpr }})) continue;
+        const auto *row = reinterpret_cast<const unsigned char *>(ftt_weight)
+            + ({{ call.weight_row_offset | cppexpr }});
+        ftt::quantized::prefetch_bytes(row + 4096LL);
+        for (ftt::dim_t bfp_m = 0; bfp_m < {{ call.local_m_capacity }}LL; ++bfp_m) {
+            const ftt::dim_t bfp_local_m = bfp_m;
+            const float accumulator = ftt::quantized::dot<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+                ftt_prepared[bfp_m], row, {{ call.k }}LL);
+            ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, accumulator);
+        }
+    }
+{% endif %}
 }
 {% endif %}
 {% endfor %}

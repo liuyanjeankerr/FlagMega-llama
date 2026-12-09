@@ -1,6 +1,6 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
-"""Qwen3.5 MoE text decode-1 with native packed GGUF expert banks."""
+"""Qwen3.5 MoE text decode-1 and N-token prefill with native packed GGUF expert banks."""
 
 from collections import Counter
 from dataclasses import dataclass, replace
@@ -37,7 +37,15 @@ class Qwen35MoeGgufImporter:
     """Import text inference only; vision and speculative MTP stay out of scope."""
 
     def __init__(self, checkpoint, *, layer=None, revision=None, block_size=256, num_blocks=16,
-                 fused_shared_expert=True, packed_experts=True):
+                 fused_shared_expert=True, packed_experts=True, execution_phase="decode", num_tokens=1):
+        if execution_phase not in ("decode", "prefill"):
+            raise ImporterError("Qwen3.5 MoE execution_phase must be decode or prefill; it is not inferred from state.")
+        if type(num_tokens) is not int or num_tokens <= 0 or execution_phase == "decode" and num_tokens != 1:
+            raise ImporterError("Token count must be a positive integer; decode requires exactly one token.")
+        # prefill: num_tokens rows per call, written to the caches at the sequence's next positions; the logits are
+        # the last row's (the next token after the chunk)
+        self.execution_phase = execution_phase
+        self.num_tokens = num_tokens
         self.checkpoint = checkpoint_from_path(checkpoint) if isinstance(checkpoint, (str, Path)) else checkpoint
         # False keeps the shared expert as separate graph ops (A/B baseline).
         self.fused_shared_expert = bool(fused_shared_expert)
@@ -158,6 +166,7 @@ class Qwen35MoeGgufImporter:
 
     def import_module(self):
         importer, c = self, self.config
+        tokens = self.num_tokens
 
         class Graph(Module):
 
@@ -203,9 +212,10 @@ class Qwen35MoeGgufImporter:
                 # The checkpoint stores [query, gate] rows interleaved per head;
                 # forward() splits that packed weight into two constant fields,
                 # so each projection streams whole rows with no runtime slice.
-                query = F.tensors.reshape(p('q'), (1, c.num_attention_heads, c.head_dim))
-                gate = F.tensors.reshape(p('gate'), (1, c.num_attention_heads, c.head_dim))
-                key, val = (F.tensors.reshape(p(part), (1, c.num_key_value_heads, c.head_dim)) for part in ('k', 'v'))
+                query = F.tensors.reshape(p('q'), (tokens, c.num_attention_heads, c.head_dim))
+                gate = F.tensors.reshape(p('gate'), (tokens, c.num_attention_heads, c.head_dim))
+                key, val = (F.tensors.reshape(p(part), (tokens, c.num_key_value_heads, c.head_dim))
+                            for part in ('k', 'v'))
                 query = rms_norm(query, weights['self_attn.q_norm.weight'], c.epsilon, name=name + '_q_norm')
                 key = rms_norm(key, weights['self_attn.k_norm.weight'], c.epsilon, name=name + '_k_norm')
                 query, key = (F.nn.rope(x, cosine, sine, rotary_dim=c.rotary_dim, name=name + '_' + part + '_rope')
@@ -220,7 +230,7 @@ class Qwen35MoeGgufImporter:
                 attended = F.nn.paged_attention(packed_q, state, layer_id, scale=c.head_dim**-0.5, layout=layout,
                                                 hidden_size=c.query_size)
                 gated = F.math.mul(F.tensors.unpack(attended, axis=-1), F.math.sigmoid(gate))
-                output = self.project(F.tensors.reshape(gated, (1, c.query_size)), weights, infos,
+                output = self.project(F.tensors.reshape(gated, (tokens, c.query_size)), weights, infos,
                                       'self_attn.o_proj.weight', name=name + '_attention_output')
                 return output, state
 
@@ -288,7 +298,7 @@ class Qwen35MoeGgufImporter:
                 gate_signal = F.math.matmul(value, weights['mlp.shared_expert_gate.weight'], transpose_b=True,
                                             name=name + '_shared_gate_signal')
                 shared_gate = F.math.sigmoid(gate_signal)
-                shared_gate = F.tensors.broadcast_to(shared_gate, shape=(1, c.shared_intermediate_size))
+                shared_gate = F.tensors.broadcast_to(shared_gate, shape=(tokens, c.shared_intermediate_size))
                 shared = F.math.mul(shared, shared_gate, name=name + '_shared_gated')
 
                 shared = self.project(shared, weights, infos, 'mlp.shared_expert.down_proj.weight',
@@ -296,7 +306,8 @@ class Qwen35MoeGgufImporter:
                 return F.math.add(routed, shared, name=name + '_moe_output')
 
             def decoder(self, kind, infos, state_type, rotary_type, index):
-                name = 'decode_' + ('linear' if kind == 'linear_attention' else 'attention') + '_' + str(index)
+                phase = 'decode' if importer.execution_phase == 'decode' else 'prefill'
+                name = phase + '_' + ('linear' if kind == 'linear_attention' else 'attention') + '_' + str(index)
                 params = []
 
                 def parameter(key, value_type):
@@ -305,7 +316,7 @@ class Qwen35MoeGgufImporter:
                     params.append(node)
                     return node
 
-                hidden = parameter('hidden', tensor_type('bfloat16', (1, c.hidden_size)))
+                hidden = parameter('hidden', tensor_type('bfloat16', (tokens, c.hidden_size)))
                 state = parameter('state', state_type)
                 layer_id = parameter('layer_id', tensor_type('int32', ()))
                 if kind == 'full_attention':
@@ -328,7 +339,7 @@ class Qwen35MoeGgufImporter:
                 return name, tuple(infos)
 
             def forward(self):
-                ids = self.input('input_ids', tensor_type('int32', (1, )), id='input_ids')
+                ids = self.input('input_ids', tensor_type('int32', (tokens, )), id='input_ids')
                 entry_gdn = gdn = self.input('gated_delta_net_state', importer.gdn_config.ref_type, id='gdn_state')
                 entry_paged = paged = self.input('paged_attention_state', importer.paged_config.ref_type,
                                                  id='paged_state')
@@ -413,6 +424,9 @@ class Qwen35MoeGgufImporter:
                     else:
                         paged = updated
                 norm = self.weight_at(importer.model_prefix + 'norm.weight', (c.hidden_size, ))
+                if importer.execution_phase == 'prefill' and tokens > 1:
+                    hidden = F.tensors.slice(hidden, starts=(tokens - 1, ), ends=(tokens, ), axes=(0, ),
+                                             name='prefill_last_hidden')
                 hidden = rms_norm(hidden, norm, c.epsilon, name='final_norm')
                 lm_key = 'lm_head.weight' if 'lm_head.weight' in importer.checkpoint.keys else emb_key
                 lm_info = importer.info(lm_key, (c.vocab_size, c.hidden_size))
@@ -423,8 +437,10 @@ class Qwen35MoeGgufImporter:
                 self.function('main', (ids, entry_gdn, entry_paged), (logits, token, gdn, paged))
 
         metadata = {
-            'architecture': 'Qwen3_5MoeForConditionalGeneration', 'model_type': 'qwen3_5_moe', 'mode': 'decode-1',
-            'execution_phase': 'decode', 'tokens_per_call': 1, 'scope': 'text-decoder', 'revision': self.revision,
+            'architecture': 'Qwen3_5MoeForConditionalGeneration', 'model_type': 'qwen3_5_moe',
+            'mode': 'decode-1' if self.execution_phase == 'decode' else 'prefill',
+            'execution_phase': self.execution_phase, 'tokens_per_call': self.num_tokens, 'scope': 'text-decoder',
+            'revision': self.revision,
             'model_prefix': self.model_prefix, 'num_hidden_layers': len(self.layers), 'source_num_hidden_layers':
             c.num_hidden_layers, 'imported_layer_indices': self.layers, 'layer_types': tuple(c.layer_types[i]
                                                                                              for i in self.layers),

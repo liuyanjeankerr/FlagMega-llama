@@ -19,7 +19,9 @@
 static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.mesh_coordinates(worker=true) }}
 {{ entry.worker_identity() }}
-    auto *const ftt_source = {{ call.value | cppexpr }};
+    // token rows: a prefill chunk runs the decode body once per row (each row routes independently)
+    for (ftt::dim_t ftt_moe_row = 0; ftt_moe_row < {{ call.rows | default(1) }}LL; ++ftt_moe_row) {
+    auto *const ftt_source = {{ call.value | cppexpr }} + ftt_moe_row * {{ call.hidden }}LL;
     const float *const ftt_router = {{ call.router_weight | cppexpr }};
     // Expert row addressing.  Separate GGUF banks keep each expert's gate, up
     // and down blocks in three tensors ~150 MB apart; the packed bank stores
@@ -53,7 +55,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         return ftt_down + (ftt_e * {{ call.hidden }}LL + ftt_h) * {{ call.down_row_bytes }}LL;
     };
 {% endif %}
-    auto *const ftt_result = {{ call.result | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }} + ftt_moe_row * {{ call.hidden }}LL;
     // One decode stream serializes whole launches (the launch mutex), so
     // function-scope scratch is a safe cross-worker handoff surface.
     static float ftt_moe_logits[{{ call.experts }}];
@@ -580,6 +582,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         }
         ++ftt_phase_worker_launch;
     }
+    }  // token rows
 #undef FTT_MOE_WORK_DONE
 #undef FTT_MOE_PHASE_MARK
 }

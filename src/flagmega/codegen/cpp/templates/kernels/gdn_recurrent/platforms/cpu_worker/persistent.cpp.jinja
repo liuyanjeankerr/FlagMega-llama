@@ -27,8 +27,8 @@
 static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.mesh_coordinates(worker=true) }}
 {{ entry.worker_identity() }}
-    auto *const ftt_gdn_qkv = {{ call.qkv | cppexpr }};
-    auto *const ftt_gdn_projection_input = {{ call.projection_input | cppexpr }};
+    auto *const ftt_gdn_qkv_base = {{ call.qkv | cppexpr }};
+    auto *const ftt_gdn_projection_base = {{ call.projection_input | cppexpr }};
     auto *const ftt_gdn_b_weight = {{ call.b_weight | cppexpr }};
     auto *const ftt_gdn_a_weight = {{ call.a_weight | cppexpr }};
     auto *const ftt_gdn_a_log = {{ call.a_log | cppexpr }};
@@ -73,6 +73,13 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         ftt_phase_last = ftt_phase_now;                                                                \
     }
 
+    // Token rows in order: the state carries from one token to the next (a prefill chunk computes what its tokens'
+    // decode steps compute). The scratch row is reused per token, so a barrier closes each token's norm phase.
+    for (ftt::dim_t gdn_token = 0; gdn_token < {{ call.rows | default(1) }}LL; ++gdn_token) {
+    auto *const ftt_gdn_qkv = ftt_gdn_qkv_base + ({{ call.qkv_row | cppexpr }});
+    auto *const ftt_gdn_projection_input = ftt_gdn_projection_base + ({{ call.projection_row | cppexpr }});
+    cached_head = -1;
+    cached_norm_head = -1;
 {{ entry.strided_loop("local_values", call.local_capacity) }} {
         if (!(local_values < ({{ call.active_values | cppexpr }})) || !({{ call.writer_active | cppexpr }})) continue;
         const ftt::dim_t global_value = {{ call.global_value | cppexpr }};
@@ -163,6 +170,10 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             * ftt::to_float(ftt_gdn_norm_weight[global_value % {{ call.value_dim }}LL])) * activation;
         ftt_gdn_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_gdn_result, output);
     }
+    if (gdn_token + 1 < {{ call.rows | default(1) }}LL) {
+{{ entry.team_barrier() }}
+    }
+    }  // token rows
     FTT_GDN_PHASE_MARK(1)
 #undef FTT_GDN_PHASE_MARK
 }

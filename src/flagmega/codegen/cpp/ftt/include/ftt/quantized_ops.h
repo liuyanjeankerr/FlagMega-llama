@@ -550,6 +550,44 @@ struct prepared_source {
 namespace detail {
 
 // q8_0: one scale and one signed byte per element in every 32-element block.
+// The quantization of one row into caller storage (k values, k / 32 scales and sums, k / 4 corrections).
+template <class T>
+FTT_DEVICE_INLINE void quantize_into(const T *source, dim_t k, signed char *values_out, float *scales_out,
+                                     int32_t *sums_out, int32_t *corrections_out) {
+    for (dim_t block = 0; block < k / 32; ++block) {
+        const float32x4x4_t first = neon_source<T>::load(source + block * 32);
+        const float32x4x4_t second = neon_source<T>::load(source + block * 32 + 16);
+        float32x4_t magnitude = vabsq_f32(first.val[0]);
+        for (int quarter = 1; quarter < 4; ++quarter)
+            magnitude = vmaxq_f32(magnitude, vabsq_f32(first.val[quarter]));
+        for (int quarter = 0; quarter < 4; ++quarter)
+            magnitude = vmaxq_f32(magnitude, vabsq_f32(second.val[quarter]));
+        const float largest = vmaxvq_f32(magnitude);
+        const float inverse = largest > 0.0f ? 127.0f / largest : 0.0f;
+        scales_out[block] = largest / 127.0f;
+        sums_out[block] = 0;
+        const int32x4_t narrow[4][2] = {
+            {vcvtnq_s32_f32(vmulq_n_f32(first.val[0], inverse)), vcvtnq_s32_f32(vmulq_n_f32(first.val[1], inverse))},
+            {vcvtnq_s32_f32(vmulq_n_f32(first.val[2], inverse)), vcvtnq_s32_f32(vmulq_n_f32(first.val[3], inverse))},
+            {vcvtnq_s32_f32(vmulq_n_f32(second.val[0], inverse)), vcvtnq_s32_f32(vmulq_n_f32(second.val[1], inverse))},
+            {vcvtnq_s32_f32(vmulq_n_f32(second.val[2], inverse)), vcvtnq_s32_f32(vmulq_n_f32(second.val[3], inverse))},
+        };
+        // narrow[quarter][half] is elements quarter * 8 + half * 4, so the
+        // correction lands at its element group's index.
+        for (int quarter = 0; quarter < 4; ++quarter) {
+            for (int half = 0; half < 2; ++half)
+                corrections_out[block * 8 + quarter * 2 + half] = -32 * vaddvq_s32(narrow[quarter][half]);
+            sums_out[block] += vaddvq_s32(narrow[quarter][0]) + vaddvq_s32(narrow[quarter][1]);
+        }
+        for (int half = 0; half < 2; ++half) {
+            const int8x16_t bytes = vcombine_s8(
+                vqmovn_s16(vcombine_s16(vqmovn_s32(narrow[2 * half][0]), vqmovn_s32(narrow[2 * half][1]))),
+                vqmovn_s16(vcombine_s16(vqmovn_s32(narrow[2 * half + 1][0]), vqmovn_s32(narrow[2 * half + 1][1]))));
+            vst1q_s8(values_out + block * 32 + half * 16, bytes);
+        }
+    }
+}
+
 template <class T>
 FTT_DEVICE_INLINE prepared_source<T> quantize_row(const T *source, dim_t k) {
     thread_local std::vector<signed char> values;
@@ -561,39 +599,30 @@ FTT_DEVICE_INLINE prepared_source<T> quantize_row(const T *source, dim_t k) {
     scales.resize(static_cast<size_t>(k / 32));
     block_sums.resize(static_cast<size_t>(k / 32));
     corrections.resize(static_cast<size_t>(k / 4));
-    for (dim_t block = 0; block < k / 32; ++block) {
-        const float32x4x4_t first = neon_source<T>::load(source + block * 32);
-        const float32x4x4_t second = neon_source<T>::load(source + block * 32 + 16);
-        float32x4_t magnitude = vabsq_f32(first.val[0]);
-        for (int quarter = 1; quarter < 4; ++quarter)
-            magnitude = vmaxq_f32(magnitude, vabsq_f32(first.val[quarter]));
-        for (int quarter = 0; quarter < 4; ++quarter)
-            magnitude = vmaxq_f32(magnitude, vabsq_f32(second.val[quarter]));
-        const float largest = vmaxvq_f32(magnitude);
-        const float inverse = largest > 0.0f ? 127.0f / largest : 0.0f;
-        scales.data()[block] = largest / 127.0f;
-        block_sums.data()[block] = 0;
-        const int32x4_t narrow[4][2] = {
-            {vcvtnq_s32_f32(vmulq_n_f32(first.val[0], inverse)), vcvtnq_s32_f32(vmulq_n_f32(first.val[1], inverse))},
-            {vcvtnq_s32_f32(vmulq_n_f32(first.val[2], inverse)), vcvtnq_s32_f32(vmulq_n_f32(first.val[3], inverse))},
-            {vcvtnq_s32_f32(vmulq_n_f32(second.val[0], inverse)), vcvtnq_s32_f32(vmulq_n_f32(second.val[1], inverse))},
-            {vcvtnq_s32_f32(vmulq_n_f32(second.val[2], inverse)), vcvtnq_s32_f32(vmulq_n_f32(second.val[3], inverse))},
-        };
-        // narrow[quarter][half] is elements quarter * 8 + half * 4, so the
-        // correction lands at its element group's index.
-        for (int quarter = 0; quarter < 4; ++quarter) {
-            for (int half = 0; half < 2; ++half)
-                corrections.data()[block * 8 + quarter * 2 + half] = -32 * vaddvq_s32(narrow[quarter][half]);
-            block_sums.data()[block] += vaddvq_s32(narrow[quarter][0]) + vaddvq_s32(narrow[quarter][1]);
-        }
-        for (int half = 0; half < 2; ++half) {
-            const int8x16_t bytes = vcombine_s8(
-                vqmovn_s16(vcombine_s16(vqmovn_s32(narrow[2 * half][0]), vqmovn_s32(narrow[2 * half][1]))),
-                vqmovn_s16(vcombine_s16(vqmovn_s32(narrow[2 * half + 1][0]), vqmovn_s32(narrow[2 * half + 1][1]))));
-            vst1q_s8(values.data() + block * 32 + half * 16, bytes);
-        }
-    }
+    quantize_into(source, k, values.data(), scales.data(), block_sums.data(), corrections.data());
     return {source, values.data(), scales.data(), block_sums.data(), corrections.data()};
+}
+
+// Row `slot` of a multi-row call (prefill): its own storage, so `rows` prepared activations coexist; each row is
+// quantized exactly as quantize_row quantizes it (a prefill row computes what the decode step of its token does).
+template <class T>
+FTT_DEVICE_INLINE prepared_source<T> quantize_row_slot(const T *source, dim_t k, dim_t slot, dim_t rows) {
+    thread_local std::vector<signed char> values;
+    thread_local std::vector<float> scales;
+    thread_local std::vector<int32_t> block_sums;
+    thread_local std::vector<int32_t> corrections;
+    if (values.size() < static_cast<size_t>(rows * k)) {
+        values.resize(static_cast<size_t>(rows * k));
+        scales.resize(static_cast<size_t>(rows * (k / 32)));
+        block_sums.resize(static_cast<size_t>(rows * (k / 32)));
+        corrections.resize(static_cast<size_t>(rows * (k / 4)));
+    }
+    signed char *v = values.data() + slot * k;
+    float *s = scales.data() + slot * (k / 32);
+    int32_t *b = block_sums.data() + slot * (k / 32);
+    int32_t *c = corrections.data() + slot * (k / 4);
+    quantize_into(source, k, v, s, b, c);
+    return {source, v, s, b, c};
 }
 
 FTT_DEVICE_INLINE bool sdot_available() {
@@ -930,6 +959,22 @@ FTT_DEVICE_INLINE prepared_source<T> prepare(const T *source, dim_t k) {
             return detail::quantize_row(source, k);
     }
 #endif
+    return {source, nullptr, nullptr, nullptr, nullptr};
+}
+
+// prepare() for row `slot` of a `rows`-row call: every slot keeps its own quantized copy.
+template <encoding Format, class T>
+FTT_DEVICE_INLINE prepared_source<T> prepare_slot(const T *source, dim_t k, dim_t slot, dim_t rows) {
+#if defined(FTT_QUANTIZED_INT8)
+    if constexpr ((Format == encoding::q4_0 || Format == encoding::q4_1 || Format == encoding::q5_0
+                   || Format == encoding::q8_0 || Format == encoding::q6_k)
+                  && detail::neon_source<T>::supported) {
+        if (k > 0 && k % 32 == 0)
+            return detail::quantize_row_slot(source, k, slot, rows);
+    }
+#endif
+    (void)slot;
+    (void)rows;
     return {source, nullptr, nullptr, nullptr, nullptr};
 }
 
