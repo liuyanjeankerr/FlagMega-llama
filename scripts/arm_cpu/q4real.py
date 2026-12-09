@@ -141,13 +141,17 @@ def run_moe_generation(runtime, tokenizer, ids, steps, out):
     slot_mapping = bindings["paged_state.slot_mapping"]
     query_start_loc = bindings["paged_state.query_start_loc"]
     block_table = bindings["paged_state.block_table"]
-    block_table.fill_(0)
+    # identity page map, as create_paged_attention_state builds it: a zero table aliases every
+    # logical page onto physical page 0 once the context passes block_size tokens
+    block_table.copy_(torch.arange(block_table.numel(), dtype=block_table.dtype).reshape(block_table.shape))
     query_start_loc[0], query_start_loc[1] = 0, 1
 
     def launch(token, step):
+        # the kernels write the token at slot seq_lens, rope it at that position and advance
+        # seq_lens themselves (test_cache_advance.py), so seq_lens is the number of cached tokens
         input_ids.fill_(token)
-        seq_lens.fill_(step + 1)
-        slot_mapping.fill_(step)
+        seq_lens.fill_(step)
+        slot_mapping.fill_(max(step - 1, 0))
 
     launch(ids[0], 0)
     runtime._prepare_bound(bindings)
