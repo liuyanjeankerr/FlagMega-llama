@@ -3,6 +3,7 @@
  */
 #pragma once
 #include "ftt.h"
+#include <cstdlib>
 
 // Q4_0/Q4_1/Q6_K rows decode in NEON vectors on an ARM host. Every weight
 // and product rounds exactly as the scalar loop does (multiply, then add);
@@ -1018,6 +1019,105 @@ void dot_tile_sdot(const signed char *const *values, const float *const *scales,
     dot_tile_products<Format, R, NT, true>(values, scales, block_sums, rows, row_stride, k, out);
 }
 
+// ---- relaxed prefill tile (FTT_PREFILL_RELAXED=1): i8mm, not bit-identical to dot() ----
+//
+// 4 weight rows x 4 token activations per call. Per 32-element block the int32 total of each (row, token) pair comes
+// from four SMMLA (2x2 pairs, 8 elements each); one float conversion and one fma then serve four pairs. dot() keeps
+// four per-lane partial sums in float instead, so the results differ in the last bits (summation order only).
+#if defined(__clang__)
+#define FTT_TARGET_I8MM __attribute__((target("i8mm")))
+#elif defined(__GNUC__)
+#define FTT_TARGET_I8MM __attribute__((target("+i8mm")))
+#else
+#define FTT_TARGET_I8MM
+#endif
+
+FTT_DEVICE_INLINE bool i8mm_available() {
+#if defined(__linux__) && defined(__aarch64__)
+    return (getauxval(AT_HWCAP2) & (1UL << 13)) != 0;  // HWCAP2_I8MM
+#elif defined(__APPLE__)
+    int value = 0;
+    size_t size = sizeof(value);
+    return sysctlbyname("hw.optional.arm.FEAT_I8MM", &value, &size, nullptr, 0) == 0 && value != 0;
+#else
+    return false;
+#endif
+}
+
+FTT_TARGET_I8MM
+FTT_DEVICE_INLINE int32x4_t neon_smmla(int32x4_t acc, int8x16_t a, int8x16_t b) {
+    __asm__("smmla %0.4s, %1.16b, %2.16b" : "+w"(acc) : "w"(a), "w"(b));
+    return acc;
+}
+
+// One block's 16 codes per half (elements 0-15 and 16-31) of a Q4_0 / Q8_0 row.
+template <encoding Format>
+FTT_DEVICE_INLINE void block_codes(const unsigned char *block, int8x16_t &low, int8x16_t &high) {
+    if constexpr (Format == encoding::q4_0) {
+        const uint8x16_t packed = vld1q_u8(block + 2);
+        low = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(packed, vdupq_n_u8(15))), vdupq_n_s8(8));
+        high = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(packed, 4)), vdupq_n_s8(8));
+    } else {
+        low = vld1q_s8(reinterpret_cast<const signed char *>(block + 2));
+        high = vld1q_s8(reinterpret_cast<const signed char *>(block + 18));
+    }
+}
+
+template <encoding Format>
+FTT_TARGET_I8MM
+void mmla_tile_4x4(const unsigned char *rows, dim_t row_stride, const signed char *const *values,
+                   const float *const *scales, dim_t k, float *out) {
+    // acc[rp][tp]: rows 2rp, 2rp+1 x tokens 2tp, 2tp+1 as [r0t0, r0t1, r1t0, r1t1]
+    float32x4_t acc[2][2];
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 2; ++j)
+            acc[i][j] = vdupq_n_f32(0.0f);
+    const dim_t blocks = k / 32;
+    for (dim_t b = 0; b < blocks; ++b) {
+        int8x16_t w[2][4];  // per row pair: the four 8-element groups, 2 rows x 8 bytes each
+        float d[4];
+        for (int rp = 0; rp < 2; ++rp) {
+            int8x16_t low0, high0, low1, high1;
+            const unsigned char *b0 = rows + (2 * rp) * row_stride + b * block_bytes<Format>();
+            const unsigned char *b1 = b0 + row_stride;
+            block_codes<Format>(b0, low0, high0);
+            block_codes<Format>(b1, low1, high1);
+            w[rp][0] = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(low0), vreinterpretq_s64_s8(low1)));
+            w[rp][1] = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(low0), vreinterpretq_s64_s8(low1)));
+            w[rp][2] = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(high0), vreinterpretq_s64_s8(high1)));
+            w[rp][3] = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(high0), vreinterpretq_s64_s8(high1)));
+            d[2 * rp] = static_cast<float>(*reinterpret_cast<const __fp16 *>(b0));
+            d[2 * rp + 1] = static_cast<float>(*reinterpret_cast<const __fp16 *>(b1));
+        }
+        for (int tp = 0; tp < 2; ++tp) {
+            const signed char *v0 = values[2 * tp] + b * 32;
+            const signed char *v1 = values[2 * tp + 1] + b * 32;
+            const int8x16_t first0 = vld1q_s8(v0), second0 = vld1q_s8(v0 + 16);
+            const int8x16_t first1 = vld1q_s8(v1), second1 = vld1q_s8(v1 + 16);
+            int8x16_t x[4];
+            x[0] = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(first0), vreinterpretq_s64_s8(first1)));
+            x[1] = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(first0), vreinterpretq_s64_s8(first1)));
+            x[2] = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(second0), vreinterpretq_s64_s8(second1)));
+            x[3] = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(second0), vreinterpretq_s64_s8(second1)));
+            const float s0 = scales[2 * tp][b], s1 = scales[2 * tp + 1][b];
+            for (int rp = 0; rp < 2; ++rp) {
+                int32x4_t sum = vdupq_n_s32(0);
+                for (int g = 0; g < 4; ++g)
+                    sum = neon_smmla(sum, w[rp][g], x[g]);
+                const float32x4_t scale = {d[2 * rp] * s0, d[2 * rp] * s1, d[2 * rp + 1] * s0, d[2 * rp + 1] * s1};
+                acc[rp][tp] = vfmaq_f32(acc[rp][tp], vcvtq_f32_s32(sum), scale);
+            }
+        }
+    }
+    for (int rp = 0; rp < 2; ++rp)
+        for (int tp = 0; tp < 2; ++tp) {
+            out[(2 * rp) * 4 + 2 * tp] = vgetq_lane_f32(acc[rp][tp], 0);
+            out[(2 * rp) * 4 + 2 * tp + 1] = vgetq_lane_f32(acc[rp][tp], 1);
+            out[(2 * rp + 1) * 4 + 2 * tp] = vgetq_lane_f32(acc[rp][tp], 2);
+            out[(2 * rp + 1) * 4 + 2 * tp + 1] = vgetq_lane_f32(acc[rp][tp], 3);
+        }
+}
+
 } // namespace detail
 #endif
 
@@ -1166,6 +1266,55 @@ FTT_DEVICE_INLINE void dot_tile(const prepared_source<T> *const *prepared, int n
     case 6: dot_tile_fixed<Format, R, 6>(prepared, rows, row_stride, k, out); return;
     case 7: dot_tile_fixed<Format, R, 7>(prepared, rows, row_stride, k, out); return;
     default: dot_tile_fixed<Format, R, 8>(prepared, rows, row_stride, k, out); return;
+    }
+}
+
+// Relaxed prefill products (FTT_PREFILL_RELAXED=1 at run time): out[r * 4 + t] for 4 weight rows (one stride) and
+// nt <= 4 token activations; i8mm per-block int32 totals, so results differ from dot() in the last bits. Falls back
+// to the exact dot_tile when the format, the activations or the CPU do not allow it.
+FTT_DEVICE_INLINE bool prefill_relaxed() {
+    static const bool on = [] {
+        const char *value = std::getenv("FTT_PREFILL_RELAXED");
+#if defined(FTT_QUANTIZED_INT8)
+        return value != nullptr && value[0] == '1' && detail::i8mm_available();
+#else
+        (void)value;
+        return false;
+#endif
+    }();
+    return on;
+}
+
+template <encoding Format, class T>
+FTT_DEVICE_INLINE void dot_tile_4rows(const prepared_source<T> *const *prepared, int nt, const unsigned char *rows,
+                                      dim_t row_stride, dim_t k, float *out) {
+#if defined(FTT_QUANTIZED_INT8)
+    if constexpr (Format == encoding::q4_0 || Format == encoding::q8_0) {
+        bool quantized = prefill_relaxed() && k % 32 == 0 && nt >= 1 && nt <= 4;
+        for (int t = 0; t < nt && quantized; ++t)
+            quantized = prepared[t]->values != nullptr;
+        if (quantized) {
+            const signed char *values[4];
+            const float *scales[4];
+            for (int t = 0; t < 4; ++t) {
+                const int src = t < nt ? t : nt - 1;  // padding tokens repeat the last one; their results are dropped
+                values[t] = prepared[src]->values;
+                scales[t] = prepared[src]->scales;
+            }
+            float tile[16];
+            detail::mmla_tile_4x4<Format>(rows, row_stride, values, scales, k, tile);
+            for (int r = 0; r < 4; ++r)
+                for (int t = 0; t < nt; ++t)
+                    out[r * 4 + t] = tile[r * 4 + t];
+            return;
+        }
+    }
+#endif
+    for (int r = 0; r < 4; ++r) {
+        float row_out[8];
+        dot_tile<Format, 1>(prepared, nt, rows + r * row_stride, 0, k, row_out);
+        for (int t = 0; t < nt; ++t)
+            out[r * 4 + t] = row_out[t];
     }
 }
 
