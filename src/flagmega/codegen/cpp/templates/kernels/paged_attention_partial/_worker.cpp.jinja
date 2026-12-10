@@ -123,10 +123,19 @@
    reused when the running maximum no longer changed after it was formed. Only
    libm calls and a repeated dot are saved; every value is the same one the
    direct form computes. #}
-        float *const attention_scores = static_cast<float *>(__builtin_alloca(
-            sizeof(float) * static_cast<size_t>(token_end - token_begin + 1)));
-        float *const attention_probabilities = static_cast<float *>(__builtin_alloca(
-            sizeof(float) * static_cast<size_t>(token_end - token_begin + 1)));
+{# Per-worker scratch that grows with the context. An alloca here would stay
+   on the stack until the function returns, once per (head, query token) of
+   the loop: a prefill chunk at a 16K context needs tens of MiB. #}
+        static thread_local float *attention_scratch = nullptr;
+        static thread_local size_t attention_scratch_capacity = 0;
+        const size_t attention_span = static_cast<size_t>(token_end - token_begin + 1);
+        if (attention_scratch_capacity < 2 * attention_span) {
+            __builtin_free(attention_scratch);
+            attention_scratch = static_cast<float *>(__builtin_malloc(sizeof(float) * 2 * attention_span));
+            attention_scratch_capacity = 2 * attention_span;
+        }
+        float *const attention_scores = attention_scratch;
+        float *const attention_probabilities = attention_scratch + attention_span;
         ftt::dim_t attention_final_maximum_token = token_begin;
         for (ftt::dim_t token = token_begin; token < token_end; ++token) {
             const float score = attention_score(token);
