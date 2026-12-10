@@ -1,5 +1,5 @@
 # Copyright 2026 FlagOS Contributors
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
 
 import concurrent.futures
 import ctypes
@@ -34,7 +34,7 @@ from flagmega.rules.neutral import decompose_rms_norm_rule
 from flagmega.runtime import load
 from flagmega.selection import override_plan
 from flagmega.targets.cpu_aarch64 import CpuAarch64Target
-from python.test.flagmega.passes.test_fuse_qkv_statistics import qkv_statistics_graph
+from tests.passes.test_fuse_qkv_statistics import qkv_statistics_graph
 
 
 torch = pytest.importorskip("torch")

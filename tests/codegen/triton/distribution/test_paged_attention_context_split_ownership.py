@@ -160,9 +160,9 @@ def test_split_plan_still_rejects_an_unusable_mesh():
     )
 
     work = paged_attention_work(_AttentionModule().build())
-    assert paged_attention_split_plan((fm.Placement((1, 1), "yx", "bb"),), work) == (0, 1)
     for placements in (
         (),
+        (fm.Placement((1, 1), "yx", "bb"), ),
         (fm.Placement((8, ), "x", "b"), fm.Placement((8, 16), "yx", "bb")),
     ):
         with pytest.raises(ValueError, match="paged-attention decomposition"):

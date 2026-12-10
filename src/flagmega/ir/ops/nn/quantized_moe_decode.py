@@ -1,5 +1,5 @@
 # Copyright 2025- FlagOS Contributors
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
 """Fused decode-1 MoE over native GGUF packed expert weights."""
 
 from typing import Mapping, Sequence

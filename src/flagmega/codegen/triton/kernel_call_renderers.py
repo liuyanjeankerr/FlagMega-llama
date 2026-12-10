@@ -2846,11 +2846,8 @@ def _gdn_recurrent_call(raw) -> dict[str, object]:
             f"TIR GDN recurrent {raw.get('variant')!r} variant requires exactly "
             f"one owner-local row; got {local_m}."
         )
-    if local_m > _MAX_OWNER_LOCAL_ROWS:
-        raise CodegenError(
-            "TIR GDN recurrent supports at most "
-            f"{_MAX_OWNER_LOCAL_ROWS} owner-local rows; got {local_m}."
-        )
+    # The Triton row bound (_MAX_OWNER_LOCAL_ROWS) is checked where the Triton
+    # source is rendered: a cpu_worker prefill chunk carries one row per token.
     row_coordinate = "recurrent_token" if local_m != 1 else None
     rows = (
         tuple("0" for _ in local_shape[:-1]) if row_coordinate is None
@@ -2890,6 +2887,18 @@ def _gdn_recurrent_call(raw) -> dict[str, object]:
         "norm_weight": _pointer(norm_weight),
         "result": _pointer(result),
         "core_scratch": _pointer(scratch),
+        "local_m": local_m,
+        "z_offset": emit_local_scalar_offset(z["abi"], (*rows, local_value)),
+        "result_offset": emit_local_scalar_offset(result_abi, (*rows, local_value)),
+        # cpu_worker token rows: the template walks a prefill chunk token after token (gdn_token) from the
+        # unoffset buffers, so the state carries from one token to the next.
+        "rows": local_shape[0],
+        "qkv_buffer": _pointer(qkv),
+        "projection_buffer": _pointer(projection_input),
+        "qkv_row": emit_local_scalar_offset(qkv["abi"], ("gdn_token", "0")),
+        "projection_row": emit_local_scalar_offset(projection_input["abi"], ("gdn_token", "0")),
+        "token_z_offset": emit_local_scalar_offset(z["abi"], ("gdn_token", local_value)),
+        "token_result_offset": emit_local_scalar_offset(result_abi, ("gdn_token", local_value)),
         "local_capacity": local_shape[-1],
         "active_values": emit_active_extent(result_abi, 1),
         "global_value": global_value,

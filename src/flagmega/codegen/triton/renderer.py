@@ -80,6 +80,11 @@ def render_triton_package(
                 and unsupported not in (None, "IQ4_XS", "Q4_K")):
             raise CodegenError("Triton kernels implement native GGUF IQ4_XS/Q4_K rows only; "
                                f"{call.get('family')} {unsupported} rows require the cpp codegen backend.")
+        if call.get("family") == "gdn_recurrent":
+            from flagmega.codegen.triton.kernel_call_renderers import _MAX_OWNER_LOCAL_ROWS
+            if int(call.get("local_m", 1)) > _MAX_OWNER_LOCAL_ROWS:
+                raise CodegenError("TIR GDN recurrent supports at most "
+                                   f"{_MAX_OWNER_LOCAL_ROWS} owner-local rows; got {call['local_m']}.")
     prepared = spec.prepare(descriptor, RENDERER_VERSION) if spec.prepare is not None else descriptor
     source = spec.render(prepared, RENDERER_VERSION)
     source_path = destination / "generated_kernels.py"

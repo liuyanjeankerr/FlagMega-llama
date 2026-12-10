@@ -1,5 +1,5 @@
 /* Copyright 2026 FlagOS Contributors
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
 // Inner loop of the cpu-worker packed k-major GEMV kernels over int8 weights.

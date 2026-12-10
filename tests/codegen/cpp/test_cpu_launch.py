@@ -6,6 +6,7 @@ import subprocess
 import pytest
 
 from flagmega.codegen.cpp.build import resolve_toolchain
+from flagmega.codegen.cpp.build import FTT_INCLUDE_DIR
 
 
 SOURCE = r'''
@@ -202,10 +203,7 @@ def test_cpu_launch_primitives_and_recovery(tmp_path):
     source = tmp_path / "cpu_launch_test.cpp"
     binary = tmp_path / "cpu_launch_test"
     source.write_text(SOURCE)
-    include = (
-        Path(__file__).parents[4]
-        / "triton/flagmega/codegen/cpp/ftt/include"
-    )
+    include = FTT_INCLUDE_DIR
     command = [
         compiler,
         "-std=c++20",
@@ -260,10 +258,7 @@ def test_cpu_lane_reductions_and_dot_runs(tmp_path, sve_dot):
         ):
             pytest.skip("SVE-BF16 is not available in the native compiler target")
     source.write_text(REDUCE_SOURCE)
-    include = (
-        Path(__file__).parents[4]
-        / "triton/flagmega/codegen/cpp/ftt/include"
-    )
+    include = FTT_INCLUDE_DIR
     command = [
         compiler,
         *architecture_flags,

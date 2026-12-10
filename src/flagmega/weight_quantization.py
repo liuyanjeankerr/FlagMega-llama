@@ -1,5 +1,5 @@
 # Copyright 2026 FlagOS Contributors
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
 """Weight-only int8 storage for the C++ cpu-worker/v1 route.
 
 The IR, packing rules and k_major_n8_k16 addressing stay BF16. An int8

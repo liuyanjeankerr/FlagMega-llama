@@ -59,7 +59,8 @@ def post_function_boundary_pack_propagation(module: IRModule, target) -> IRModul
     target.register_pack_propagation_rules(registry)
     rules = (
         *registry.propagation_rules,
-        *post_boundary_auto_packing_neutral_rules(),
+        *post_boundary_auto_packing_neutral_rules(
+            pack_to_bitcast=bool(getattr(target, "post_boundary_pack_to_bitcast", False))),
     )
     current = DataflowPass("FusePackedNormStatsInputCast", (fuse_norm_stats_input_cast_rule(),)).run(module)
     for iteration in range(16):

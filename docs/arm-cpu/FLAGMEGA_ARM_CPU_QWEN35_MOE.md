@@ -596,12 +596,12 @@ FLAGMEGA_GGUF=$GGUF FLAGMEGA_HF=$HF FLAGMEGA_RDATA_ANON_THP=1 FTT_CPU_SITE_PROFI
 
 # 本地 shared 融合测试
 # FLAGMEGA_TRITON_DIR=$PWD/python/triton PYTHONPATH=$PWD/fmstub \
-#   python3 -m pytest python/test/flagmega/ir/ops/nn/test_quantized_moe_shared_decode.py \
-#     python/test/flagmega/codegen/cpp/test_native_quantized_kernels.py -k "moe or shared"
+#   python3 -m pytest tests/ir/ops/nn/test_quantized_moe_shared_decode.py \
+#     tests/codegen/cpp/test_native_quantized_kernels.py -k "moe or shared"
 
 # 本地单测（Mac；fmstub 是仓库根的纯 Python triton 桩，见其 __init__.py 文档字符串）
 # FLAGMEGA_TRITON_DIR=$PWD/python/triton PYTHONPATH=$PWD/fmstub \
-#   python3 -m pytest python/test/flagmega/codegen/cpp/test_native_quantized_kernels.py -k moe_gemv
+#   python3 -m pytest tests/codegen/cpp/test_native_quantized_kernels.py -k moe_gemv
 ```
 
 测量纪律（继承基线文档 §3.3/§7）：跑前 `ps aux --sort=-%cpu` 确认无污染；`2>&1 > file` 会把 stderr（画像 dump）留在终端、stdout 落文件——两者都要留时必须 `> file 2>&1`；35B 出现退化（§5.3）该窗口数据一律作废。

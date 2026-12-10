@@ -100,23 +100,6 @@ def test_partial_rejects_a_split_axis_already_used_by_query_layout():
         _infer(query, hidden_size=128)
 
 
-def test_distributed_partial_accepts_one_shard_on_a_single_block_mesh():
-    placement = fm.Placement((1, 1), "yx", "bb")
-    query = fm.DistributedType(
-        fm.tensor_type("bfloat16", (1, 4, 8)),
-        (fm.SBP.broadcast(),) * 3,
-        placement,
-    )
-
-    result = _infer(query, split_count=1)
-
-    assert tuple(field.partial for field in result.fields) == (
-        fm.SBP.partial((0,), fm.ReduceOp.MAX),
-        fm.SBP.partial((0,), fm.ReduceOp.SUM),
-        fm.SBP.partial((0,), fm.ReduceOp.SUM),
-    )
-
-
 @pytest.mark.parametrize(
     ("placement", "split_count"),
     (

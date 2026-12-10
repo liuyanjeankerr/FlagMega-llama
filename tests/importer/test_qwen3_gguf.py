@@ -1,5 +1,5 @@
 # Copyright 2025- FlagOS Contributors
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
 """Native Qwen3 GGUF checkpoint contracts."""
 
 import numpy as np
@@ -92,7 +92,8 @@ def write_qwen3_gguf(path, *, arch="qwen3", layers=LAYERS, head_count_kv=2, rota
 
     for key, value in (("embedding_length", HIDDEN), ("block_count", layers), ("feed_forward_length", INTERMEDIATE),
                        ("attention.head_count", 4), ("attention.head_count_kv", head_count_kv),
-                       ("attention.key_length", 64), ("rope.dimension_count", rotary or 64)):
+                       ("attention.key_length", 64), ("rope.dimension_count", rotary or 64),
+                       ("context_length", 40960)):
         writer.add_uint32(arch + "." + key, value)
     writer.add_float32(arch + ".attention.layer_norm_rms_epsilon", 1e-6)
     writer.add_float32(arch + ".rope.freq_base", 1_000_000.0)
@@ -135,8 +136,8 @@ def test_qwen3_gguf_config_and_namespace(checkpoint):
     assert config["head_dim"] == 64 and config["tie_word_embeddings"] is True
     assert config["rope_theta"] == 1_000_000.0 and config["max_position_embeddings"] == 40960
     assert config["quantization_config"] == {
-        "quant_method": "gguf", "activation_scheme": "native", "fmt": "IQ4_XS/Q4_0/Q4_1/Q4_K/Q6_K"}
-    assert config["gguf"] == {"path": "qwen3-iq4.gguf", "architecture": "qwen3"}
+        "quant_method": "gguf", "activation_scheme": "native"}
+    assert config["gguf"] == {"path": "qwen3-iq4.gguf", "architecture": "qwen3", "padding_token_id": None}
     prefix = "model.layers.0."
     assert {prefix + name for name in (
         "input_layernorm.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight",

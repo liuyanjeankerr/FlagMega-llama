@@ -28,8 +28,8 @@
 static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.mesh_coordinates(worker=true) }}
 {{ entry.worker_identity() }}
-    auto *const ftt_gdn_qkv_base = {{ call.qkv | cppexpr }};
-    auto *const ftt_gdn_projection_base = {{ call.projection_input | cppexpr }};
+    auto *const ftt_gdn_qkv_base = {{ (call.qkv_buffer | default(call.qkv)) | cppexpr }};
+    auto *const ftt_gdn_projection_base = {{ (call.projection_buffer | default(call.projection_input)) | cppexpr }};
     auto *const ftt_gdn_b_weight = {{ call.b_weight | cppexpr }};
     auto *const ftt_gdn_a_weight = {{ call.a_weight | cppexpr }};
     auto *const ftt_gdn_a_log = {{ call.a_log | cppexpr }};
@@ -225,7 +225,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             const ftt::dim_t local_values = ftt_head * {{ call.value_dim }}LL + ftt_j;
             if (!(local_values < ({{ call.active_values | cppexpr }})) || !({{ call.writer_active | cppexpr }})) continue;
             const ftt::dim_t global_value = {{ call.global_value | cppexpr }};
-            const float gate = ftt::to_float(ftt_gdn_z[{{ call.z_offset | cppexpr }}]);
+            const float gate = ftt::to_float(ftt_gdn_z[{{ (call.token_z_offset | default(call.z_offset)) | cppexpr }}]);
 {% if call.accurate_norm_silu %}
             const float activation = gate / (1.0f + expf(-gate));
 {% else %}
@@ -233,7 +233,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% endif %}
             const float output = ((ftt::to_float(ftt_t_core[gdn_token][ftt_j]) * inverse_rms)
                 * ftt::to_float(ftt_gdn_norm_weight[global_value % {{ call.value_dim }}LL])) * activation;
-            ftt_gdn_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_gdn_result, output);
+            ftt_gdn_result[{{ (call.token_result_offset | default(call.result_offset)) | cppexpr }}] = ftt::store_as(ftt_gdn_result, output);
         }
     }
     }
@@ -330,7 +330,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             cached_inverse_rms = ftt::rsqrt(square_sum / {{ call.value_dim }}.0f + {{ call.epsilon | cppfloat }});
             cached_norm_head = head;
         }
-        const float gate = ftt::to_float(ftt_gdn_z[{{ call.z_offset | cppexpr }}]);
+        const float gate = ftt::to_float(ftt_gdn_z[{{ (call.token_z_offset | default(call.z_offset)) | cppexpr }}]);
 {% if call.accurate_norm_silu %}
         const float activation = gate / (1.0f + expf(-gate));
 {% else %}
@@ -338,7 +338,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% endif %}
         const float output = ((ftt::to_float(ftt_gdn_scratch[global_value]) * cached_inverse_rms)
             * ftt::to_float(ftt_gdn_norm_weight[global_value % {{ call.value_dim }}LL])) * activation;
-        ftt_gdn_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_gdn_result, output);
+        ftt_gdn_result[{{ (call.token_result_offset | default(call.result_offset)) | cppexpr }}] = ftt::store_as(ftt_gdn_result, output);
     }
     if (gdn_token + 1 < {{ call.rows | default(1) }}LL) {
 {{ entry.team_barrier() }}

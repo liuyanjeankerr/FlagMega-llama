@@ -1,5 +1,5 @@
 # Copyright 2025- FlagOS Contributors
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
 """Qwen3.5 MoE text decode-1 and N-token prefill with native packed GGUF expert banks."""
 
 from collections import Counter

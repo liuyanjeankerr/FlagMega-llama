@@ -36,12 +36,13 @@ def auto_packing_neutral_rules() -> tuple[RewriteRule, ...]:
     )
 
 
-def post_boundary_auto_packing_neutral_rules() -> tuple[RewriteRule, ...]:
+def post_boundary_auto_packing_neutral_rules(*, pack_to_bitcast: bool = False) -> tuple[RewriteRule, ...]:
     """Neutral equalities following target post-boundary propagation."""
 
     return (
         unpack_to_bitcast_rule(),
-        pack_to_bitcast_rule(),
+        # A target opts in (cpu-aarch64): a final-axis pack of a scalar tensor becomes a view.
+        *((pack_to_bitcast_rule(),) if pack_to_bitcast else ()),
         fold_pointwise_padded_slice_rule(),
         *auto_packing_neutral_rules(),
     )

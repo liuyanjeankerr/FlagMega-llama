@@ -1,0 +1,35 @@
+// flagmega-kernel: add_norm_stats/local_rows_rms platform=cpu_worker
+{# Owner-local multi-row form (a prefill chunk): every row is complete on this
+   owner, so no partials are exchanged. One worker owns a row: it writes the
+   rounded sum and squares the stored values through the same cascade the
+   single-row `rms` form folds, so a prefill row's statistic is the one the
+   decode step of its token computes. cpu-worker/v1 runs one block, so the
+   row/statistic writer guards of the Triton form are always active; rows are
+   contiguous `columns`-wide vectors in source, residual and result. #}
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "add_norm_stats" and call.variant == "local_rows_rms" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates(worker=true) }}
+{{ entry.worker_identity() }}
+    auto *const ftt_source = {{ call.source | cppexpr }};
+    auto *const ftt_residual = {{ call.residual | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+    auto *const ftt_stats = {{ call.stats | cppexpr }};
+    for (ftt::dim_t add_norm_row = ftt_thread; add_norm_row < {{ call.rows }}LL; add_norm_row += ftt_threads) {
+        const ftt::dim_t add_norm_base = add_norm_row * {{ call.columns }}LL;
+        for (ftt::dim_t add_norm_lane = 0; add_norm_lane < {{ call.columns }}LL; ++add_norm_lane) {
+            const float add_norm_sum = ftt::to_float(ftt_source[add_norm_base + add_norm_lane])
+                                       + ftt::to_float(ftt_residual[add_norm_base + add_norm_lane]);
+            ftt_result[add_norm_base + add_norm_lane] = ftt::store_as(ftt_result, add_norm_sum);
+        }
+        auto add_norm_value_at = [&](ftt::dim_t add_norm_index) -> float {
+            return ftt::to_float(ftt_result[add_norm_base + add_norm_index]);
+        };
+        ftt_stats[add_norm_row] = ftt::store_as(
+            ftt_stats, ftt::cpu_cascade_sum_squares({{ call.columns }}LL, add_norm_value_at));
+    }
+{{ entry.team_barrier() }}
+}
+{% endif %}
+{% endfor %}

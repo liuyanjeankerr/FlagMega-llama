@@ -233,6 +233,9 @@ class CpuAarch64Target(PyNttTarget):
     name = "cpu-aarch64"
     policy_version = "pyntt-cpu-aarch64/v1"
     default_execution_policy = DEFAULT_CPU_EXECUTION_POLICY
+    # Post-boundary PackToBitcast: the C++ templates read a final-axis pack of
+    # a scalar tensor as the same bytes, so it stays a view.
+    post_boundary_pack_to_bitcast = True
 
     def __init__(self, capability: CpuAarch64Capability | None = None, *,
                  options: NttTargetOptions | None = None, triton_implementation_model=None,

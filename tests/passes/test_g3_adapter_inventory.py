@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Optional early audits reject runtime adapters, including loop bodies."""
 
+from dataclasses import replace
+
 import pytest
 from flagmega import ir as fm
 from flagmega.compiler import Compiler

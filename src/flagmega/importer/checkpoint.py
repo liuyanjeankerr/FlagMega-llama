@@ -961,6 +961,8 @@ class GGUFCheckpoint:
             raise ImporterError("GGUF Qwen3 attention heads must be divisible by KV heads.")
         if positive("attention.value_length", head_dim) != head_dim:
             raise ImporterError("GGUF Qwen3 key and value head dimensions must match.")
+        if positive("rope.dimension_count", head_dim) != head_dim:
+            raise ImporterError("Qwen3 GGUF must apply RoPE to the complete head dimension.")
         embedding = self._raw.get("token_embd.weight")
         if embedding is None or len(embedding.shape) != 2 or int(embedding.shape[0]) != hidden:
             raise ImporterError("GGUF Qwen3 token embedding must be a matrix with embedding_length columns.")

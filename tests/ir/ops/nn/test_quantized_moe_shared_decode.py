@@ -1,5 +1,5 @@
 # Copyright 2026 FlagOS Contributors
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
 """The fused shared-expert MoE op must evaluate exactly like the graph it replaces."""
 import numpy as np
 import pytest
@@ -7,7 +7,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from python.test.flagmega.codegen.cpp.test_native_quantized_kernels import packed_rows
+from tests.codegen.cpp.test_native_quantized_kernels import packed_rows
 
 EXPERTS, TOP_K, HIDDEN, INTERMEDIATE, SHARED = 8, 3, 256, 256, 256
 ROW_BYTES = {'Q4_0': 18, 'Q4_1': 20, 'Q6_K': 210}
@@ -140,7 +140,7 @@ def packed_graph(encoding, shared_encoding, shared_down_encoding, *, fused_const
 def test_packed_bank_evaluates_like_separate_banks(encoding, shared_encoding, shared_down_encoding):
     """Packing is a byte permutation: the importer's constant-island bank and a
     numpy-built bank both evaluate exactly like the three separate banks."""
-    from python.test.flagmega.codegen.cpp.test_native_quantized_kernels import pack_expert_bank
+    from tests.codegen.cpp.test_native_quantized_kernels import pack_expert_bank
     inputs = moe_inputs(encoding, shared_encoding, shared_down_encoding)
     evaluator = TorchEvaluator(DictWeightResolver({}))
     separate, = evaluator.run(moe_graph(encoding, shared_encoding, shared_down_encoding, fused=True), inputs)
