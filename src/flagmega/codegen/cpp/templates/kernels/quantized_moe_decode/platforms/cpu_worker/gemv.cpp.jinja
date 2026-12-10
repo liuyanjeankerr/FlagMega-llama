@@ -101,6 +101,27 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     static ftt_g_counter_t ftt_g_next_c;
     static ftt_g_counter_t ftt_g_next_d;
 
+    // phase wall time on worker 0 (FTT_CPU_SITE_PROFILE), registered like the decode form's series
+    static const char *const ftt_gphase_names[] = {"A_router", "B_topk", "lists", "C_gate_up", "D_down", "merge"};
+    static double ftt_gphase_seconds[6] = {};
+    static const bool ftt_gphase_registered = [] {
+        static ftt::phase_profile::Series ftt_gphase_series;
+        ftt_gphase_series.symbol = "{{ call.symbol }}_grouped";
+        ftt_gphase_series.phase_names = ftt_gphase_names;
+        ftt_gphase_series.seconds = ftt_gphase_seconds;
+        ftt_gphase_series.phase_count = 6;
+        ftt::phase_profile::register_series(&ftt_gphase_series);
+        return true;
+    }();
+    (void)ftt_gphase_registered;
+    const bool ftt_gphase_on = ftt_thread == 0 && ftt::phase_profile::enabled();
+    auto ftt_gphase_last = std::chrono::steady_clock::now();
+    auto ftt_gphase = [&](int index) {
+        if (!ftt_gphase_on) return;
+        const auto now = std::chrono::steady_clock::now();
+        ftt_gphase_seconds[index] += std::chrono::duration<double>(now - ftt_gphase_last).count();
+        ftt_gphase_last = now;
+    };
     // A: router logits, every token against each 4-row group of the router (as the decode form, row by row)
 {{ entry.static_loop("local_router_group", call.router_groups) }}
         for (ftt::dim_t ftt_t = 0; ftt_t < {{ N }}LL; ++ftt_t) {
@@ -128,6 +149,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     }
 {% endif %}
 {{ entry.team_barrier() }}
+    ftt_gphase(0);
 
     // B: softmax, top-k and the norm-top-k rescale per token (the decode form's code), tokens spread over workers
     for (ftt::dim_t ftt_t = ftt_thread; ftt_t < {{ N }}LL; ftt_t += ftt_threads) {
@@ -171,6 +193,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             ftt_scores[ftt_s] /= ftt_selected;
     }
 {{ entry.team_barrier() }}
+    ftt_gphase(1);
     // the assignment lists, on one worker (N * top_k entries); the counters reset for C and D
     if (ftt_thread == 0) {
         for (ftt::dim_t ftt_e = 0; ftt_e < {{ call.experts }}LL; ++ftt_e)
@@ -195,6 +218,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         ftt_g_next_d.value.store(0, std::memory_order_relaxed);
     }
 {{ entry.team_barrier() }}
+    ftt_gphase(2);
 
     // C: gate/up. Units: (active expert, chunk_c rows), then the shared expert's chunks; each token's activation is
     // quantized once per worker (pool 0 routed, pool 1 shared).
@@ -336,6 +360,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         }
     }
 {{ entry.team_barrier() }}
+    ftt_gphase(3);
 
     // D: down. Units: (active expert, chunk_d hidden rows), then the shared expert's; every activated row is
     // quantized once per worker (pool 2: routed (token, slot) rows, then the shared rows).
@@ -469,6 +494,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         }
     }
 {{ entry.team_barrier() }}
+    ftt_gphase(4);
 
     // merge: per token, the slots in order, then the shared expert (the decode form's order and roundings)
     for (ftt::dim_t ftt_t = 0; ftt_t < {{ N }}LL; ++ftt_t) {
@@ -483,6 +509,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             ftt_result[{{ call.destination_offset | cppexpr }} + local_hidden] = ftt::store_as(ftt_result, ftt_moe_output);
         }
     }
+    ftt_gphase(5);
     return;
     }
 {% endif %}
