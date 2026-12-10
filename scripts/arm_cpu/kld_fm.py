@@ -46,6 +46,7 @@ class Scorer:
         self.sum_kld = self.sum_kld2 = self.sum_nll = self.sum_nll_base = 0.0
         self.same_top = self.count = 0
         self.per_chunk = []
+        self.rows = []  # (kld, argmax, base argmax) per scored position, in scoring order
 
     def add(self, logits, base_row, target):
         logits = logits.astype(np.float32)
@@ -65,7 +66,9 @@ class Scorer:
         self.sum_nll += nll
         self.sum_nll_base += nll_base
         self.count += 1
-        self.same_top += int(imax == int(np.argmax(p_log_base)))
+        base_top = int(np.argmax(p_log_base))
+        self.same_top += int(imax == base_top)
+        self.rows.append((kld, imax, base_top))
         return kld
 
     def summary(self):
@@ -73,7 +76,17 @@ class Scorer:
         return {"positions": self.count, "mean_kld": self.sum_kld / n,
                 "kld_stderr": math.sqrt(max(self.sum_kld2 / n - (self.sum_kld / n) ** 2, 0.0) / n),
                 "same_top": self.same_top / n, "ppl": math.exp(self.sum_nll / n), "ppl_base": math.exp(self.sum_nll_base / n),
-                "mean_kld_by_chunk": self.per_chunk}
+                "mean_kld_by_chunk": self.per_chunk, **self._spread()}
+
+    def _spread(self):
+        if not self.rows:
+            return {}
+        kld = np.array([row[0] for row in self.rows])
+        return {"median_kld": float(np.median(kld)), "p99_kld": float(np.percentile(kld, 99)),
+                "max_kld": float(kld.max()), "max_kld_row": int(kld.argmax())}
+
+    def save_rows(self, path):
+        np.save(path, np.array(self.rows, dtype=np.float64))
 
 
 def run_decode(args, base):
@@ -149,6 +162,7 @@ def main():
     ap.add_argument("--tokens", type=int, default=128)
     ap.add_argument("--chunks", type=int, default=2)
     ap.add_argument("--out")
+    ap.add_argument("--rows", help="save the per-position (kld, argmax, base argmax) rows as .npy")
     args = ap.parse_args()
     base = read_base(args.base)
     print(f"base: n_ctx {base[0]}, vocab {base[1]}, chunks {base[2]}, scored rows per chunk {base[5]}", flush=True)
@@ -156,6 +170,8 @@ def main():
     result = {"mode": args.mode, "relaxed": os.environ.get("FTT_PREFILL_RELAXED", "0"), "artifact": args.artifact,
               **scorer.summary()}
     print(json.dumps(result, indent=1), flush=True)
+    if args.rows:
+        scorer.save_rows(args.rows)
     if args.out:
         Path(args.out).write_text(json.dumps(result, indent=1))
     return 0
