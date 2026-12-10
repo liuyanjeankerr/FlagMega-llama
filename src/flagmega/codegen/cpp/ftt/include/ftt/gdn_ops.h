@@ -238,5 +238,107 @@ template <class TA, class TB> FTT_DEVICE_INLINE float dot(const TA *a, const TB 
 #endif
 }
 
+// Prefill forms over a token's scaled key and query, computed once per token and head instead of once per state
+// row: kk[k] = key[k] * key_scale (bf16-rounded when RoundKey) and qq[k] = (query[k] * query_scale_inv, rounded when
+// RoundQuery) * query_scale, exactly the lane values recalled_dot / update_core form. R state rows at once so their
+// accumulator chains overlap; per row the operations and their order are recalled_dot's and update_core's, so the
+// results are bit-identical to them.
+template <bool RoundKey, class TKey>
+FTT_DEVICE_INLINE void scaled_key(const TKey *key, long long n, float key_scale, float *kk) {
+    for (long long k = 0; k < n; ++k) {
+        float lane_key = to_float(key[k]) * key_scale;
+        if (RoundKey) lane_key = to_float(to_bfloat16(lane_key));
+        kk[k] = lane_key;
+    }
+}
+
+template <bool RoundQuery, class TQuery>
+FTT_DEVICE_INLINE void scaled_query(const TQuery *query, long long n, float query_scale_inv, float query_scale,
+                                    float *qq) {
+    for (long long k = 0; k < n; ++k)
+        qq[k] = RoundQuery ? to_float(to_bfloat16(to_float(query[k]) * query_scale_inv)) * query_scale
+                           : to_float(query[k]) * query_scale_inv * query_scale;
+}
+
+template <int R>
+FTT_DEVICE_INLINE void recalled_rows(const float *const *state, const float *kk, long long n, float decay, float *out) {
+#if defined(FTT_GDN_NEON)
+    const float32x4_t vdecay = vdupq_n_f32(decay);
+    float32x4_t acc[R];
+    for (int r = 0; r < R; ++r) acc[r] = vdupq_n_f32(0.0f);
+    long long k = 0;
+    for (; k + 4 <= n; k += 4) {
+        const float32x4_t lane_key = vld1q_f32(kk + k);
+        for (int r = 0; r < R; ++r)
+            acc[r] = vaddq_f32(acc[r], vmulq_f32(vmulq_f32(vld1q_f32(state[r] + k), vdecay), lane_key));
+    }
+    for (int r = 0; r < R; ++r) {
+        float tail = 0.0f;
+        for (long long j = k; j < n; ++j) tail += (state[r][j] * decay) * kk[j];
+        out[r] = sum4(acc[r]) + tail;
+    }
+#else
+    for (int r = 0; r < R; ++r) {
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        long long k = 0;
+        for (; k + 4 <= n; k += 4)
+            for (int lane = 0; lane < 4; ++lane) acc[lane] += (state[r][k + lane] * decay) * kk[k + lane];
+        float tail = 0.0f;
+        for (; k < n; ++k) tail += (state[r][k] * decay) * kk[k];
+        out[r] = fold4(acc) + tail;
+    }
+#endif
+}
+
+template <int R>
+FTT_DEVICE_INLINE void update_rows(float *const *state, const float *kk, const float *qq, long long n, float decay,
+                                   const float *delta, float *out) {
+#if defined(FTT_GDN_NEON)
+    const float32x4_t vdecay = vdupq_n_f32(decay);
+    float32x4_t vdelta[R], acc[R];
+    for (int r = 0; r < R; ++r) {
+        vdelta[r] = vdupq_n_f32(delta[r]);
+        acc[r] = vdupq_n_f32(0.0f);
+    }
+    long long k = 0;
+    for (; k + 4 <= n; k += 4) {
+        const float32x4_t lane_key = vld1q_f32(kk + k);
+        const float32x4_t lane_query = vld1q_f32(qq + k);
+        for (int r = 0; r < R; ++r) {
+            const float32x4_t updated = vaddq_f32(vmulq_f32(vld1q_f32(state[r] + k), vdecay), vmulq_f32(lane_key, vdelta[r]));
+            vst1q_f32(state[r] + k, updated);
+            acc[r] = vaddq_f32(acc[r], vmulq_f32(updated, lane_query));
+        }
+    }
+    for (int r = 0; r < R; ++r) {
+        float tail = 0.0f;
+        for (long long j = k; j < n; ++j) {
+            const float updated = state[r][j] * decay + kk[j] * delta[r];
+            state[r][j] = updated;
+            tail += updated * qq[j];
+        }
+        out[r] = sum4(acc[r]) + tail;
+    }
+#else
+    for (int r = 0; r < R; ++r) {
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        long long k = 0;
+        for (; k + 4 <= n; k += 4)
+            for (int lane = 0; lane < 4; ++lane) {
+                const float updated = state[r][k + lane] * decay + kk[k + lane] * delta[r];
+                state[r][k + lane] = updated;
+                acc[lane] += updated * qq[k + lane];
+            }
+        float tail = 0.0f;
+        for (; k < n; ++k) {
+            const float updated = state[r][k] * decay + kk[k] * delta[r];
+            state[r][k] = updated;
+            tail += updated * qq[k];
+        }
+        out[r] = fold4(acc) + tail;
+    }
+#endif
+}
+
 } // namespace gdn
 } // namespace ftt

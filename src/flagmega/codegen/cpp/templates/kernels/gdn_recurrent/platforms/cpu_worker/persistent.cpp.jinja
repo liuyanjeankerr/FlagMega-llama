@@ -17,6 +17,7 @@
    division-to-reciprocal scaling of qk, covered by the bf16 state stores. #}
 #include <chrono>
 #include <cmath>
+#include <type_traits>
 #include <ftt/gdn_ops.h>
 #include <ftt/quantized_ops.h>
 #include <ftt/phase_profile.h>
@@ -85,91 +86,155 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     auto *const ftt_gdn_z = {{ call.z | cppexpr }};
     auto *const ftt_gdn_norm_weight = {{ call.norm_weight | cppexpr }};
     auto *const ftt_gdn_result = {{ call.result | cppexpr }};
+    // Row-block streaming: a head's per-token gates first, then 8 state rows at a time carried through every token
+    // (the rows stay in L1 instead of the whole 128 x 128 state passing through the cache once per token), then the
+    // per-token norm. Each value's operations and order are the token-major form's: results are bit-identical.
+    using ftt_core_t = std::remove_cv_t<std::remove_reference_t<decltype(ftt_gdn_scratch[0])>>;
+    static thread_local float ftt_t_beta[{{ call.rows }}], ftt_t_decay[{{ call.rows }}];
+    static thread_local float ftt_t_qinv[{{ call.rows }}], ftt_t_kinv[{{ call.rows }}];
+    static thread_local ftt_core_t ftt_t_core[{{ call.rows }}][{{ call.value_dim }}];
+    static thread_local float ftt_t_kk[{{ call.rows }}][{{ call.key_dim }}];
+    static thread_local float ftt_t_qq[{{ call.rows }}][{{ call.key_dim }}];
+    using ftt_state_t = std::remove_cv_t<std::remove_reference_t<decltype(ftt_gdn_state[0])>>;
+    constexpr bool ftt_fast_rows = std::is_same_v<ftt_state_t, float>;
+    constexpr ftt::dim_t ftt_row_block = 8;
     for (ftt::dim_t ftt_head = ftt_thread; ftt_head < {{ call.value_heads }}LL; ftt_head += ftt_threads) {
-    for (ftt::dim_t gdn_token = 0; gdn_token < {{ call.rows }}LL; ++gdn_token) {
-    auto *const ftt_gdn_qkv = ftt_gdn_qkv_base + ({{ call.qkv_row | cppexpr }});
-    auto *const ftt_gdn_projection_input = ftt_gdn_projection_base + ({{ call.projection_row | cppexpr }});
-    cached_head = -1;
-    for (ftt::dim_t ftt_j = 0; ftt_j < {{ call.value_dim }}LL; ++ftt_j) {
-        const ftt::dim_t local_values = ftt_head * {{ call.value_dim }}LL + ftt_j;
-        if (!(local_values < ({{ call.active_values | cppexpr }})) || !({{ call.writer_active | cppexpr }})) continue;
+    ftt::dim_t ftt_value_head = -1, ftt_key_head = -1;
+    {
+        const ftt::dim_t local_values = ftt_head * {{ call.value_dim }}LL;
         const ftt::dim_t global_value = {{ call.global_value | cppexpr }};
-        const ftt::dim_t value_head = global_value / {{ call.value_dim }}LL;
-        const ftt::dim_t key_head = value_head {{ "%" if call.tiled_value_heads else "/" }} {{ call.key_heads if call.tiled_value_heads else call.repeats }}LL;
-        if (value_head != cached_head) {
+        ftt_value_head = global_value / {{ call.value_dim }}LL;
+        ftt_key_head = ftt_value_head {{ "%" if call.tiled_value_heads else "/" }} {{ call.key_heads if call.tiled_value_heads else call.repeats }}LL;
+    }
+    for (ftt::dim_t gdn_token = 0; gdn_token < {{ call.rows }}LL; ++gdn_token) {
+        auto *const ftt_gdn_qkv = ftt_gdn_qkv_base + ({{ call.qkv_row | cppexpr }});
+        auto *const ftt_gdn_projection_input = ftt_gdn_projection_base + ({{ call.projection_row | cppexpr }});
+        const ftt::dim_t value_head = ftt_value_head;
+        const ftt::dim_t key_head = ftt_key_head;
 {% for weight in ["b", "a"] %}
 {% set encoding = call[weight ~ "_weight_encoding"] %}
 {% if encoding in ("IQ4_XS", "Q4_K") %}
-            const auto *{{ weight }}_row = reinterpret_cast<const unsigned char *>(ftt_gdn_{{ weight }}_weight)
-                + value_head * {{ (call.projection_dim // 256) * (136 if encoding == "IQ4_XS" else 144) }}LL;
-            float {{ weight }}_projection = ftt::quantized::dot<ftt::quantized::encoding::{{ "iq4_xs" if encoding == "IQ4_XS" else "q4_k" }}>(ftt_gdn_projection_input, {{ weight }}_row, {{ call.projection_dim }}LL);
+        const auto *{{ weight }}_row = reinterpret_cast<const unsigned char *>(ftt_gdn_{{ weight }}_weight)
+            + value_head * {{ (call.projection_dim // 256) * (136 if encoding == "IQ4_XS" else 144) }}LL;
+        float {{ weight }}_projection = ftt::quantized::dot<ftt::quantized::encoding::{{ "iq4_xs" if encoding == "IQ4_XS" else "q4_k" }}>(ftt_gdn_projection_input, {{ weight }}_row, {{ call.projection_dim }}LL);
 {% else %}
-            float {{ weight }}_projection = ftt::gdn::dot(ftt_gdn_{{ weight }}_weight + value_head * {{ call.projection_dim }}LL, ftt_gdn_projection_input, {{ call.projection_dim }}LL);
+        float {{ weight }}_projection = ftt::gdn::dot(ftt_gdn_{{ weight }}_weight + value_head * {{ call.projection_dim }}LL, ftt_gdn_projection_input, {{ call.projection_dim }}LL);
 {% endif %}
-            {{ weight }}_projection = ftt::to_float(ftt::to_bfloat16({{ weight }}_projection));
+        {{ weight }}_projection = ftt::to_float(ftt::to_bfloat16({{ weight }}_projection));
 {% endfor %}
-            beta = ftt::sigmoid(b_projection);
+        float ftt_beta = ftt::sigmoid(b_projection);
 {% if call.round_beta %}
-            beta = ftt::to_float(ftt::to_bfloat16(beta));
+        ftt_beta = ftt::to_float(ftt::to_bfloat16(ftt_beta));
 {% endif %}
-            const float decay_input = a_projection + ftt::to_float(ftt_gdn_dt_bias[value_head]);
+        const float decay_input = a_projection + ftt::to_float(ftt_gdn_dt_bias[value_head]);
 {% if call.gate_math_mode == "accurate" %}
-            const float softplus = decay_input > 20.0f ? decay_input : log1pf(expf(decay_input));
-            decay = expf(-expf(ftt::to_float(ftt_gdn_a_log[value_head])) * softplus);
+        const float softplus = decay_input > 20.0f ? decay_input : log1pf(expf(decay_input));
+        const float ftt_decay = expf(-expf(ftt::to_float(ftt_gdn_a_log[value_head])) * softplus);
 {% else %}
-            const float softplus = decay_input > 20.0f ? decay_input : ftt::log(1.0f + ftt::exp(decay_input));
-            decay = ftt::exp(-ftt::exp(ftt::to_float(ftt_gdn_a_log[value_head])) * softplus);
+        const float softplus = decay_input > 20.0f ? decay_input : ftt::log(1.0f + ftt::exp(decay_input));
+        const float ftt_decay = ftt::exp(-ftt::exp(ftt::to_float(ftt_gdn_a_log[value_head])) * softplus);
 {% endif %}
-            const ftt::dim_t norm_base = key_head * {{ call.key_dim }}LL;
-            const float query_square_sum = ftt::gdn::sum_squares(ftt_gdn_qkv + norm_base, {{ call.key_dim }}LL);
-            const float key_square_sum = ftt::gdn::sum_squares(ftt_gdn_qkv + {{ call.key_heads * call.key_dim }}LL + norm_base, {{ call.key_dim }}LL);
+        const ftt::dim_t norm_base = key_head * {{ call.key_dim }}LL;
+        const float query_square_sum = ftt::gdn::sum_squares(ftt_gdn_qkv + norm_base, {{ call.key_dim }}LL);
+        const float key_square_sum = ftt::gdn::sum_squares(ftt_gdn_qkv + {{ call.key_heads * call.key_dim }}LL + norm_base, {{ call.key_dim }}LL);
 {% if call.qk_norm_add %}
-            const float query_norm = sqrtf(query_square_sum + {{ call.qk_norm_epsilon | cppfloat }});
-            const float key_norm = sqrtf(key_square_sum + {{ call.qk_norm_epsilon | cppfloat }});
+        const float query_norm = sqrtf(query_square_sum + {{ call.qk_norm_epsilon | cppfloat }});
+        const float key_norm = sqrtf(key_square_sum + {{ call.qk_norm_epsilon | cppfloat }});
 {% else %}
-            const float query_norm = ftt::max(sqrtf(query_square_sum), {{ call.qk_norm_epsilon | cppfloat }});
-            const float key_norm = ftt::max(sqrtf(key_square_sum), {{ call.qk_norm_epsilon | cppfloat }});
+        const float query_norm = ftt::max(sqrtf(query_square_sum), {{ call.qk_norm_epsilon | cppfloat }});
+        const float key_norm = ftt::max(sqrtf(key_square_sum), {{ call.qk_norm_epsilon | cppfloat }});
 {% endif %}
-            query_norm_inv = 1.0f / query_norm;
-            key_norm_inv = 1.0f / key_norm;
-            cached_head = value_head;
-        }
-        const ftt::dim_t query_base = key_head * {{ call.key_dim }}LL;
-        const ftt::dim_t key_base = {{ call.key_heads * call.key_dim }}LL + query_base;
-        const ftt::dim_t state_base = global_value * {{ call.key_dim }}LL;
-        const float recalled = ftt::gdn::recalled_dot<{{ "true" if call.round_normalized_qk else "false" }}>(
-            ftt_gdn_state + state_base, ftt_gdn_qkv + key_base, {{ call.key_dim }}LL, decay, key_norm_inv);
-        const float target = ftt::to_float(ftt_gdn_qkv[{{ 2 * call.key_heads * call.key_dim }}LL + global_value]);
-        const float delta = (target - recalled) * beta;
-        float core = ftt::gdn::update_core<{{ "true" if call.round_normalized_qk else "false" }}, {{ "true" if call.round_normalized_qk else "false" }}>(
-            ftt_gdn_state + state_base, ftt_gdn_qkv + key_base, ftt_gdn_qkv + query_base, {{ call.key_dim }}LL,
-            decay, key_norm_inv, delta, query_norm_inv, {{ call.query_scale | cppfloat }});
+        ftt_t_beta[gdn_token] = ftt_beta;
+        ftt_t_decay[gdn_token] = ftt_decay;
+        ftt_t_qinv[gdn_token] = 1.0f / query_norm;
+        ftt_t_kinv[gdn_token] = 1.0f / key_norm;
+        // the token's scaled key and query (the lane values the recall and update passes form)
+        ftt::gdn::scaled_key<{{ "true" if call.round_normalized_qk else "false" }}>(
+            ftt_gdn_qkv + {{ call.key_heads * call.key_dim }}LL + norm_base, {{ call.key_dim }}LL,
+            ftt_t_kinv[gdn_token], ftt_t_kk[gdn_token]);
+        ftt::gdn::scaled_query<{{ "true" if call.round_normalized_qk else "false" }}>(
+            ftt_gdn_qkv + norm_base, {{ call.key_dim }}LL, ftt_t_qinv[gdn_token], {{ call.query_scale | cppfloat }},
+            ftt_t_qq[gdn_token]);
+    }
+    const ftt::dim_t query_base = ftt_key_head * {{ call.key_dim }}LL;
+    const ftt::dim_t key_base = {{ call.key_heads * call.key_dim }}LL + query_base;
+    for (ftt::dim_t ftt_r0 = 0; ftt_r0 < {{ call.value_dim }}LL; ftt_r0 += ftt_row_block) {
+        for (ftt::dim_t gdn_token = 0; gdn_token < {{ call.rows }}LL; ++gdn_token) {
+            auto *const ftt_gdn_qkv = ftt_gdn_qkv_base + ({{ call.qkv_row | cppexpr }});
+            const float decay = ftt_t_decay[gdn_token];
+            const float key_norm_inv = ftt_t_kinv[gdn_token];
+            const float query_norm_inv = ftt_t_qinv[gdn_token];
+            const float beta = ftt_t_beta[gdn_token];
+            if constexpr (ftt_fast_rows) {
+                // 4 rows at a time over the token's scaled key / query (same operations as the per-row passes)
+                bool ftt_all = true;
+                for (ftt::dim_t ftt_j = ftt_r0; ftt_j < ftt_r0 + ftt_row_block; ++ftt_j) {
+                    const ftt::dim_t local_values = ftt_head * {{ call.value_dim }}LL + ftt_j;
+                    ftt_all = ftt_all && (local_values < ({{ call.active_values | cppexpr }})) && ({{ call.writer_active | cppexpr }});
+                }
+                if (ftt_all) {
+                    for (ftt::dim_t ftt_j0 = ftt_r0; ftt_j0 < ftt_r0 + ftt_row_block; ftt_j0 += 4) {
+                        float *ftt_rows[4];
+                        float ftt_target[4];
+                        for (int ftt_i = 0; ftt_i < 4; ++ftt_i) {
+                            const ftt::dim_t local_values = ftt_head * {{ call.value_dim }}LL + ftt_j0 + ftt_i;
+                            const ftt::dim_t global_value = {{ call.global_value | cppexpr }};
+                            ftt_rows[ftt_i] = reinterpret_cast<float *>(ftt_gdn_state) + global_value * {{ call.key_dim }}LL;
+                            ftt_target[ftt_i] = ftt::to_float(ftt_gdn_qkv[{{ 2 * call.key_heads * call.key_dim }}LL + global_value]);
+                        }
+                        float ftt_recalled[4], ftt_delta[4], ftt_cores[4];
+                        ftt::gdn::recalled_rows<4>(ftt_rows, ftt_t_kk[gdn_token], {{ call.key_dim }}LL, decay, ftt_recalled);
+                        for (int ftt_i = 0; ftt_i < 4; ++ftt_i)
+                            ftt_delta[ftt_i] = (ftt_target[ftt_i] - ftt_recalled[ftt_i]) * beta;
+                        ftt::gdn::update_rows<4>(ftt_rows, ftt_t_kk[gdn_token], ftt_t_qq[gdn_token], {{ call.key_dim }}LL,
+                                                 decay, ftt_delta, ftt_cores);
+                        for (int ftt_i = 0; ftt_i < 4; ++ftt_i) {
+                            float core = ftt_cores[ftt_i];
 {% if call.round_core %}
-        core = ftt::to_float(ftt::to_bfloat16(core));
+                            core = ftt::to_float(ftt::to_bfloat16(core));
 {% endif %}
-        ftt_gdn_scratch[global_value] = ftt::store_as(ftt_gdn_scratch, core);
-    }
-    cached_norm_head = -1;
-    for (ftt::dim_t ftt_j = 0; ftt_j < {{ call.value_dim }}LL; ++ftt_j) {
-        const ftt::dim_t local_values = ftt_head * {{ call.value_dim }}LL + ftt_j;
-        if (!(local_values < ({{ call.active_values | cppexpr }})) || !({{ call.writer_active | cppexpr }})) continue;
-        const ftt::dim_t global_value = {{ call.global_value | cppexpr }};
-        const ftt::dim_t head = global_value / {{ call.value_dim }}LL;
-        if (head != cached_norm_head) {
-            const float square_sum = ftt::gdn::sum_squares(ftt_gdn_scratch + head * {{ call.value_dim }}LL, {{ call.value_dim }}LL);
-            cached_inverse_rms = ftt::rsqrt(square_sum / {{ call.value_dim }}.0f + {{ call.epsilon | cppfloat }});
-            cached_norm_head = head;
+                            ftt_t_core[gdn_token][(ftt_head * {{ call.value_dim }}LL + ftt_j0 + ftt_i) % {{ call.value_dim }}LL] = ftt::store_as(ftt_gdn_scratch, core);
+                        }
+                    }
+                    continue;
+                }
+            }
+            for (ftt::dim_t ftt_j = ftt_r0; ftt_j < ftt_r0 + ftt_row_block; ++ftt_j) {
+                const ftt::dim_t local_values = ftt_head * {{ call.value_dim }}LL + ftt_j;
+                if (!(local_values < ({{ call.active_values | cppexpr }})) || !({{ call.writer_active | cppexpr }})) continue;
+                const ftt::dim_t global_value = {{ call.global_value | cppexpr }};
+                const ftt::dim_t state_base = global_value * {{ call.key_dim }}LL;
+                const float recalled = ftt::gdn::recalled_dot<{{ "true" if call.round_normalized_qk else "false" }}>(
+                    ftt_gdn_state + state_base, ftt_gdn_qkv + key_base, {{ call.key_dim }}LL, decay, key_norm_inv);
+                const float target = ftt::to_float(ftt_gdn_qkv[{{ 2 * call.key_heads * call.key_dim }}LL + global_value]);
+                const float delta = (target - recalled) * beta;
+                float core = ftt::gdn::update_core<{{ "true" if call.round_normalized_qk else "false" }}, {{ "true" if call.round_normalized_qk else "false" }}>(
+                    ftt_gdn_state + state_base, ftt_gdn_qkv + key_base, ftt_gdn_qkv + query_base, {{ call.key_dim }}LL,
+                    decay, key_norm_inv, delta, query_norm_inv, {{ call.query_scale | cppfloat }});
+{% if call.round_core %}
+                core = ftt::to_float(ftt::to_bfloat16(core));
+{% endif %}
+                ftt_t_core[gdn_token][global_value % {{ call.value_dim }}LL] = ftt::store_as(ftt_gdn_scratch, core);
+            }
         }
-        const float gate = ftt::to_float(ftt_gdn_z[{{ call.z_offset | cppexpr }}]);
-{% if call.accurate_norm_silu %}
-        const float activation = gate / (1.0f + expf(-gate));
-{% else %}
-        const float activation = ftt::silu(gate);
-{% endif %}
-        const float output = ((ftt::to_float(ftt_gdn_scratch[global_value]) * cached_inverse_rms)
-            * ftt::to_float(ftt_gdn_norm_weight[global_value % {{ call.value_dim }}LL])) * activation;
-        ftt_gdn_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_gdn_result, output);
     }
+    for (ftt::dim_t gdn_token = 0; gdn_token < {{ call.rows }}LL; ++gdn_token) {
+        const float square_sum = ftt::gdn::sum_squares(&ftt_t_core[gdn_token][0], {{ call.value_dim }}LL);
+        const float inverse_rms = ftt::rsqrt(square_sum / {{ call.value_dim }}.0f + {{ call.epsilon | cppfloat }});
+        for (ftt::dim_t ftt_j = 0; ftt_j < {{ call.value_dim }}LL; ++ftt_j) {
+            const ftt::dim_t local_values = ftt_head * {{ call.value_dim }}LL + ftt_j;
+            if (!(local_values < ({{ call.active_values | cppexpr }})) || !({{ call.writer_active | cppexpr }})) continue;
+            const ftt::dim_t global_value = {{ call.global_value | cppexpr }};
+            const float gate = ftt::to_float(ftt_gdn_z[{{ call.z_offset | cppexpr }}]);
+{% if call.accurate_norm_silu %}
+            const float activation = gate / (1.0f + expf(-gate));
+{% else %}
+            const float activation = ftt::silu(gate);
+{% endif %}
+            const float output = ((ftt::to_float(ftt_t_core[gdn_token][ftt_j]) * inverse_rms)
+                * ftt::to_float(ftt_gdn_norm_weight[global_value % {{ call.value_dim }}LL])) * activation;
+            ftt_gdn_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_gdn_result, output);
+        }
     }
     }
 {{ entry.team_barrier() }}
