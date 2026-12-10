@@ -20,6 +20,7 @@ pytestmark = pytest.mark.skipif(
 # holds int8 tiles then the FP32 scales, as the rdata encoder writes them.
 PROGRAM = r"""
 #include "ftt/ftt.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <vector>
@@ -147,6 +148,7 @@ extern "C" int flagmega_int8_dot_check(unsigned int seed, int mode, int stride,
                 // Independent reference: a double sum over the active k.
                 std::vector<double> reference((size_t)(8 * n_groups), 0.0);
                 std::vector<double> magnitude((size_t)(8 * n_groups), 0.0);
+                std::vector<double> unscaled((size_t)(8 * n_groups), 0.0);
                 for (dim_t row = 0; row < (dim_t)reference.size(); ++row) {
                     for (dim_t kk = 0; kk < k; ++kk) {
                         if (active_mode > 0 && (kk % (dim_t)(active_mode + 1)) == 0) continue;
@@ -161,6 +163,7 @@ extern "C" int flagmega_int8_dot_check(unsigned int seed, int mode, int stride,
                         magnitude[(size_t)row] += std::abs(term);
                     }
                     const float scale = *c.scale(row);
+                    unscaled[(size_t)row] = magnitude[(size_t)row];
                     reference[(size_t)row] *= scale;
                     magnitude[(size_t)row] *= std::abs(scale);
                 }
@@ -179,6 +182,9 @@ extern "C" int flagmega_int8_dot_check(unsigned int seed, int mode, int stride,
                                 ++checked;
                                 if (bits == 0x80000000u && !active_row) continue;
                                 if (value == 0.0f && expected == 0.0) continue;
+                                // fp32 overflows where the exact run sums or the scaled row
+                                // sum pass FLT_MAX; the double reference does not.
+                                if (std::isinf(value) && std::max(unscaled[r], magnitude[r]) > 3.4028234663852886e38) continue;
                                 if (std::abs((double)value - expected) >
                                     1e-6 * magnitude[r] + 1e-30) {
                                     std::printf("wrong mode=%d stride=%d active=%d k=%lld row=%zu "
@@ -262,8 +268,11 @@ def test_encode_packed_weight_int8_matches_its_logical_rows():
     decoded = tiles.transpose(1, 2, 0, 3).reshape(8 * n_groups, 16 * k_groups)
     assert np.array_equal(decoded, quantized)
     assert np.array_equal(np.frombuffer(scales, dtype="<f4"), expected_scales)
-    # The zero row keeps a unit scale and exact zeros, and dequantization is exact.
+    # The zero row keeps a unit scale and exact zeros.
     assert expected_scales[zero] == 1.0 and not decoded[zero].any()
+    # Symmetric per-row rounding is off by at most half a step, max|row| / 254,
+    # and rounding the restored value to bf16 adds at most half a bf16 ulp.
     restored = torch.from_numpy(decoded.astype(np.float32) * expected_scales[:, None]).bfloat16()
     error = (restored.float() - weights.float()).abs()
-    assert (error <= weights.float().abs() * (1.0 / 254) + 1e-30).all()
+    half_step = weights.float().abs().amax(dim=-1, keepdim=True) / 254
+    assert (error <= half_step + restored.float().abs() * 2.0**-8).all()

@@ -76,7 +76,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                                 quantization=call.weight_quantization | default(none),
                                 scale_offset=call.weight_int8_scale_byte_offset | default(0),
                                 scale_row="(" ~ output.weight_group_start ~ "LL + qkv_n / "
-                                          ~ call.n_lane ~ "LL) * " ~ call.weight_scale_group_rows
+                                          ~ call.n_lane ~ "LL) * " ~ (call.weight_scale_group_rows | default(0))
                                           ~ "LL + qkv_n % " ~ call.n_lane ~ "LL")]) %}
         for (int qkv_i = 0; qkv_i < 4; ++qkv_i) {
             if (!((qkv_row_mask >> qkv_i) & 1u)) {

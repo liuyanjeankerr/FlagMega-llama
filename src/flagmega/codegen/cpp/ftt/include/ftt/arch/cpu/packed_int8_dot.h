@@ -18,7 +18,9 @@
 // in its lane order, so it equals the scalar path bit for bit. Rounding to
 // bf16 happens where every other kernel rounds: at the store.
 
+#if defined(__ARM_NEON)
 #include <arm_neon.h>
+#endif
 
 namespace ftt {
 namespace cpu_detail {
@@ -45,25 +47,20 @@ class PackedDotInt8 {
         if (active == 0u) {
             return;
         }
-        if (count != 4 || !vectorized() || lane != 16) {
-            for (int index = 0; index < 4; ++index) {
-                if ((active >> index) & 1u) {
-                    sums[index] = scalar_run(row + index, 0, k_capacity) *
-                                  scales_[scale_row_(row + index)];
-                }
-            }
-            return;
-        }
-        for (dim_t base = 0; base < k_capacity; base += 16) {
-            const dim_t end = base + 16 <= k_capacity ? base + 16 : k_capacity;
-            if (!regular(row, base, end)) {
+        // Both paths walk k one 16-wide run at a time (scalar_run holds one run)
+        // and add the run sums in ascending k.
+        const bool vector = count == 4 && vectorized() && lane == 16;
+        for (dim_t base = 0; base < k_capacity; base += kRun) {
+            const dim_t end = base + kRun <= k_capacity ? base + kRun : k_capacity;
+            if (!vector || !regular(row, base, end)) {
                 scalar_runs(row, active, base, end, sums);
             } else {
                 accumulate(row, base, sums);
             }
         }
+        // `accumulate` sums all four rows; a row outside `active` reads zero.
         for (int index = 0; index < 4; ++index) {
-            sums[index] *= scales_[scale_row_(row + index)];
+            sums[index] = ((active >> index) & 1u) ? sums[index] * scales_[scale_row_(row + index)] : 0.0f;
         }
     }
 

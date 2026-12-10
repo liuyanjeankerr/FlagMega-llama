@@ -67,7 +67,7 @@ def quantize_rows(weights):
     # A zero row keeps unit scale, so its factors are exactly zero.
     safe = np.where(scale > 0, scale, np.float32(1.0)).astype(np.float32)
     quantized = np.rint(rows / safe.astype(np.float64))
-    return np.clip(quantized, -127, 127).astype(np.int8), scale.reshape(-1)
+    return np.clip(quantized, -127, 127).astype(np.int8), safe.reshape(-1)
 
 
 def encode_packed_weight_int8(

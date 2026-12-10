@@ -371,6 +371,11 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {# One owner publishes the cache position, and advances the sequence length
    only after the final layer -- see the slot_mapping note in
    paged_attention_partial. #}
+{% if qkv_rope_worker | default(false) %}
+{# A worker team member reads the sequence length at entry; a teammate that is
+   still before that read must not see the owner's advanced value. #}
+{{ entry.team_barrier() }}
+{% endif %}
     if (shard_index == 0 && ftt_thread == 0) {
         auto *const ftt_slot_mapping = {{ call.slot_mapping | cppexpr }};
         auto *const ftt_query_start_loc = {{ call.query_start_loc | cppexpr }};

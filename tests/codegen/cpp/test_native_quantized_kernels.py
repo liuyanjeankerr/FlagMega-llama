@@ -632,6 +632,7 @@ def gdn_call(fixture, round_qk, scratch_type):
                 b_weight='b_weight', a_weight='a_weight', a_log='a_log', dt_bias='dt_bias',
                 norm_weight='norm_weight', result='result', core_scratch='core_scratch',
                 z_offset='local_values', result_offset='local_values',
+                rows=1, qkv_row='0', projection_row='0',
                 local_capacity=fixture['values'], active_values=f"{fixture['values']}",
                 global_value='local_values', value_heads=fixture['vh'], key_heads=fixture['kh'],
                 key_dim=fixture['kd'], value_dim=fixture['vd'], projection_dim=fixture['pdim'],

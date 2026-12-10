@@ -27,7 +27,9 @@
 // checked against the kernel's own offset expression per k group.  Groups
 // that do not match, and every tail, take the scalar path.
 
+#if defined(__ARM_NEON)
 #include <arm_neon.h>
+#endif
 
 #if defined(FTT_CPU_SVE_DOT)
 #include <arm_sve.h>
@@ -138,17 +140,41 @@ using Accumulator = svfloat32_t;
 using Source = bfloat16_t;
 // Every k length is legal: the predicated loads fill a short run with zeros.
 constexpr dim_t granule = 1;
-#else
+#elif defined(__ARM_NEON)
 using Accumulator = float32x4_t;
 using Source = float;
 constexpr dim_t granule = 8;
+#else
+// No vector unit (a scalar reference build): four fused lanes in the NEON
+// lane order, so the sums are the ones the NEON form computes.
+struct Accumulator {
+    float lane[4];
+};
+using Source = float;
+constexpr dim_t granule = 8;
+
+// bf16 is the top half of fp32: the same 16-bit shift as vshll_n_u16(_, 16).
+FTT_DEVICE_INLINE float widen_bits(unsigned short bits) {
+    const unsigned int word = static_cast<unsigned int>(bits) << 16;
+    float value;
+    __builtin_memcpy(&value, &word, sizeof(value));
+    return value;
+}
+
+FTT_DEVICE_INLINE void fma_lanes(Accumulator &sum, const unsigned short *weight, const float *source) {
+    for (int lane = 0; lane < 4; ++lane) {
+        sum.lane[lane] = __builtin_fmaf(widen_bits(weight[lane]), source[lane], sum.lane[lane]);
+    }
+}
 #endif
 
 FTT_DEVICE_INLINE Accumulator zero() {
 #if defined(FTT_CPU_SVE_DOT)
     return svdup_f32(0.0f);
-#else
+#elif defined(__ARM_NEON)
     return vdupq_n_f32(0.0f);
+#else
+    return Accumulator{{0.0f, 0.0f, 0.0f, 0.0f}};
 #endif
 }
 
@@ -168,12 +194,19 @@ FTT_DEVICE_INLINE void load_source(Source *scratch, const bfloat16_t *source, di
         svst1_bf16(active, reinterpret_cast<__bf16 *>(scratch + k),
                    svld1_bf16(active, bf16_ptr(source + k)));
     }
-#else
+#elif defined(__ARM_NEON)
     const unsigned short *packed = reinterpret_cast<const unsigned short *>(source);
     for (dim_t k = 0; k < count; k += 8) {
         const uint16x8_t words = vld1q_u16(packed + k);
         vst1q_f32(scratch + k, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(words), 16)));
         vst1q_f32(scratch + k + 4, vreinterpretq_f32_u32(vshll_high_n_u16(words, 16)));
+    }
+#else
+    const unsigned short *packed = reinterpret_cast<const unsigned short *>(source);
+    for (dim_t k = 0; k < count; k += 8) {  // whole 8-element runs, as the NEON form
+        for (int lane = 0; lane < 8; ++lane) {
+            scratch[k + lane] = widen_bits(packed[k + lane]);
+        }
     }
 #endif
 }
@@ -204,7 +237,7 @@ FTT_DEVICE_INLINE void accumulate(Accumulator &even, Accumulator &odd, const bfl
         even = svbfdot_f32_m(svptrue_b32(), even, svld1_bf16(active, bf16_ptr(weight + k)),
                             svld1_bf16(active, bf16_ptr(source + k)));
     }
-#else
+#elif defined(__ARM_NEON)
     const unsigned short *packed = reinterpret_cast<const unsigned short *>(weight);
     dim_t k = 0;
     for (; k + 16 <= count; k += 16) {
@@ -226,14 +259,34 @@ FTT_DEVICE_INLINE void accumulate(Accumulator &even, Accumulator &odd, const bfl
         odd = vfmaq_f32(odd, vreinterpretq_f32_u32(vshll_high_n_u16(words, 16)),
                         vld1q_f32(source + k + 4));
     }
+#else
+    const unsigned short *packed = reinterpret_cast<const unsigned short *>(weight);
+    dim_t k = 0;
+    for (; k + 16 <= count; k += 16) {
+        fma_lanes(even, packed + k, source + k);
+        fma_lanes(odd, packed + k + 4, source + k + 4);
+        fma_lanes(odd, packed + k + 8, source + k + 8);
+        fma_lanes(even, packed + k + 12, source + k + 12);
+    }
+    if (k < count) {
+        fma_lanes(even, packed + k, source + k);
+        fma_lanes(odd, packed + k + 4, source + k + 4);
+    }
 #endif
 }
 
 FTT_DEVICE_INLINE float reduce(Accumulator even, Accumulator odd) {
 #if defined(FTT_CPU_SVE_DOT)
     return svaddv_f32(svptrue_b32(), svadd_f32_x(svptrue_b32(), even, odd));
-#else
+#elif defined(__ARM_NEON)
     return vaddvq_f32(vaddq_f32(even, odd));
+#else
+    // FADDP order of vaddvq_f32: (l0 + l1) + (l2 + l3).
+    float sum[4];
+    for (int lane = 0; lane < 4; ++lane) {
+        sum[lane] = even.lane[lane] + odd.lane[lane];
+    }
+    return (sum[0] + sum[1]) + (sum[2] + sum[3]);
 #endif
 }
 

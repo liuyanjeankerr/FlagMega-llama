@@ -654,7 +654,9 @@ FTT_DEVICE_INLINE bool sdot_available() {
 #if defined(__clang__)
 #define FTT_TARGET_DOTPROD __attribute__((target("dotprod")))
 #elif defined(__GNUC__)
-#define FTT_TARGET_DOTPROD __attribute__((target("+dotprod")))
+// GCC emits the attribute as `.arch`; GNU as (2.40) takes dotprod only on an
+// armv8.2-a base, so "+dotprod" on the armv8-a default is refused there.
+#define FTT_TARGET_DOTPROD __attribute__((target("arch=armv8.2-a+dotprod")))
 #else
 #define FTT_TARGET_DOTPROD
 #endif

@@ -56,19 +56,21 @@ F32 参考自身 PPL：6.8136（llama-perplexity 口径）。在同一批打分�
 
 ### V1 kernel 测试
 
-`tests/codegen/cpp`：109 通过，32 失败。
+`tests/codegen/cpp`：**141 个用例全部通过**（2026-12-10 修复后）。
 
-迁移前的 arm 原代码（`flagmega-arm`）也跑了对应的 5 个测试文件。两边都开着 `FLAGMEGA_CPU_INT8_ACTIVATIONS=1` 时，失败集合**完全相同**：都是 33 个，逐个用例 id 对比过。所以这些失败都是 arm 线原有的，不是迁移引入的。多出来的那 1 个是 `test_cpu_add_artifact_reloads_and_rejects_a_reduced_team`，它会把这个环境变量写进 manifest 再和期望值比较，所以 V1 改成不带这个变量跑。
+修复前是 109 个通过、32 个失败。迁移前的 arm 原代码跑同样 5 个测试文件，失败集合完全相同，所以这些都是 arm 线原有的问题。修复如下：
 
-| 用例 | 数量 | 原因 |
-|---|---|---|
-| `test_cpu_packed_int8_dot_neon_matches_the_scalar_path_and_a_double_sum` | 20 | 测试用 `-U__ARM_NEON` 编标量对照，但 `packed_dot.h` 的非 SVE 分支直接用了 NEON intrinsics，编译失败 |
-| `test_cpu_worker_gdn_recurrent_*` | 6 | 测试手写的 call 字典里没有 prefill 引入的 `qkv_row` 等逐 token 字段 |
-| `test_int8_activation_build_matches_q8_block_scheme`（Q4_0/Q4_1/Q6_K） | 3 | 定义 ILUVATAR 宏的那次编译失败 |
-| `test_cpu_artifact_runtime`（packed / projected QKV） | 2 | call 缺 `weight_scale_group_rows` |
-| `test_encode_packed_weight_int8_matches_its_logical_rows` | 1 | 数值断言失败 |
+| 用例 | 数量 | 原因 | 修复 |
+|---|---|---|---|
+| `test_cpu_packed_int8_dot_neon_matches_the_scalar_path_and_a_double_sum` | 20 | 测试用 `-U__ARM_NEON` 编标量对照。`packed_dot.h` 无条件包含 `arm_neon.h`，非 SVE 分支也直接用了 NEON intrinsics，所以编不过。编过之后还暴露出 `PackedDotInt8::run` 的两个 bug：<br>① 非向量路径把整个 k 交给只容纳 16 个元素的 `scalar_run`，k>16 时栈溢出（ASan 确认）；<br>② 向量路径不看 `active` 掩码，未选中的行也写了和 | `packed_dot.h` / `packed_int8_dot.h` 按 `__ARM_NEON` 包含头文件，`packed_dot_lanes` 补上按 NEON lane 顺序的标量实现；`run` 两条路径都按 16 宽的 run 遍历，掩码外的行写 0；测试的 double 参考在 fp32 必然溢出（真值超过 FLT_MAX）时接受 inf |
+| `test_cpu_worker_gdn_recurrent_*` | 6 | 测试手写的 call 字典缺 prefill 引入的 `rows` / `qkv_row` / `projection_row` | 补上单行取值（`rows=1`、行偏移 `'0'`）；模板在缺新字段时退回原字段 |
+| `test_int8_activation_build_matches_q8_block_scheme`（Q4_0/Q4_1/Q6_K） | 3 | GCC 把 `target("+dotprod")` 输出成 `.arch armv8-a+dotprod`，GNU as 2.40 只在 armv8.2-a 基线上接受 SDOT | GCC 的属性改为 `target("arch=armv8.2-a+dotprod")`；clang 路径不变 |
+| `test_cpu_artifact_runtime`（packed / projected QKV） | 2 | `packed_fused_gemv` 模板不论是否 int8 都拼接 `weight_scale_group_rows` | 非 int8 时取默认值 0（int8 时 renderer 照旧设置） |
+| `test_encode_packed_weight_int8_matches_its_logical_rows` | 1 | `quantize_rows` 对全零行返回 scale 0，注释和测试要求单位 scale；另外测试的误差界写成了 \|w\|/254，对按行对称量化不成立 | 返回 `safe` scale；误差界改为 max\|row\|/254 加半个 bf16 ulp |
 
-这些测试没有覆盖整模型实际走的路径（整模型由 V2/V3 覆盖），修它们不在这次迁移范围内。
+另外修了一个只在 `test_cpu_worker_fused_qkv_rope_cache_two_calls_publish_once` 中偶发的竞争，原代码同样会出现（4 次跑失败 2 次）。worker 形式的 `qkv_rope_with_cache` 由 0 号线程在调用末尾推进 `sequence_lengths`，而其他线程在入口才读它，读得晚的线程会看到推进后的值，把 KV 写到错误的位置。现在发布前加了一次 team barrier。
+
+修复后重编 35B decode 与 prefill-128，`generated_kernels.cpp`、`ir/final.py`、`rdata.index.json`、`rdata.bin` 与验证所用版本 md5 完全相同（这个模型不走上面这些代码路径）。V2–V4 的结果因此仍然有效。
 
 ## 3. 发现的问题
 
