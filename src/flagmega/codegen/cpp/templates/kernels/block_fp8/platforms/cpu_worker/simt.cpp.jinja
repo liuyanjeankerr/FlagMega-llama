@@ -35,7 +35,12 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     }
 {% if call.local_n_capacity % 4 == 0 %}
     if (ftt::quantized::prefill_relaxed()) {
-    // relaxed (FTT_PREFILL_RELAXED=1): 4 weight rows x 4 tokens per i8mm tile
+    // relaxed (FTT_PREFILL_RELAXED=1): the call's tokens interleaved per pair once, then 4 weight rows x all tokens
+    const ftt_prepared_t *bfp_all[{{ call.local_m_capacity }}];
+    for (ftt::dim_t bfp_i = 0; bfp_i < {{ call.local_m_capacity }}LL; ++bfp_i)
+        bfp_all[bfp_i] = &ftt_prepared[bfp_i];
+    const auto bfp_pairs = ftt::quantized::relaxed_tokens<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}, 4>(
+        bfp_all, {{ call.local_m_capacity }}, {{ call.k }}LL);
 {{ entry.static_loop("bfp_group", call.local_n_capacity // 4) }}
         const ftt::dim_t bfp_local_m = 0;
         const unsigned char *bfp_rows[4];
@@ -49,32 +54,29 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         const bool bfp_uniform = bfp_active[0] && bfp_active[1] && bfp_active[2] && bfp_active[3]
             && bfp_rows[2] - bfp_rows[1] == bfp_stride && bfp_rows[3] - bfp_rows[2] == bfp_stride;
         ftt::quantized::prefetch_bytes(bfp_rows[0] + 4096LL);
-        for (ftt::dim_t bfp_m0 = 0; bfp_m0 < {{ call.local_m_capacity }}LL; bfp_m0 += 4) {
-            const int bfp_nt = static_cast<int>(std::min<ftt::dim_t>(4, {{ call.local_m_capacity }}LL - bfp_m0));
-            const ftt_prepared_t *bfp_tile[4];
-            for (int bfp_i = 0; bfp_i < bfp_nt; ++bfp_i)
-                bfp_tile[bfp_i] = &ftt_prepared[bfp_m0 + bfp_i];
-            float bfp_out[16];
-            if (bfp_uniform) {
-                ftt::quantized::dot_tile_4rows<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
-                    bfp_tile, bfp_nt, bfp_rows[0], bfp_stride, {{ call.k }}LL, bfp_out);
-            } else {
-                for (int bfp_r = 0; bfp_r < 4; ++bfp_r) {
-                    if (!bfp_active[bfp_r]) continue;
-                    float bfp_row_out[8];
-                    ftt::quantized::dot_tile<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}, 1>(
-                        bfp_tile, bfp_nt, bfp_rows[bfp_r], 0, {{ call.k }}LL, bfp_row_out);
-                    for (int bfp_i = 0; bfp_i < bfp_nt; ++bfp_i)
-                        bfp_out[bfp_r * 4 + bfp_i] = bfp_row_out[bfp_i];
-                }
-            }
+        float bfp_out[4 * {{ call.local_m_capacity }}];
+        if (bfp_uniform) {
+            ftt::quantized::relaxed_rows4<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+                bfp_pairs, bfp_all, bfp_rows[0], bfp_stride, {{ call.k }}LL, bfp_out, {{ call.local_m_capacity }});
+        } else {
             for (int bfp_r = 0; bfp_r < 4; ++bfp_r) {
                 if (!bfp_active[bfp_r]) continue;
-                const ftt::dim_t local_n_offsets = bfp_group * 4 + bfp_r;
-                for (int bfp_i = 0; bfp_i < bfp_nt; ++bfp_i) {
-                    const ftt::dim_t bfp_local_m = bfp_m0 + bfp_i;
-                    ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, bfp_out[bfp_r * 4 + bfp_i]);
+                for (ftt::dim_t bfp_m0 = 0; bfp_m0 < {{ call.local_m_capacity }}LL; bfp_m0 += 8) {
+                    const int bfp_nt = static_cast<int>(std::min<ftt::dim_t>(8, {{ call.local_m_capacity }}LL - bfp_m0));
+                    float bfp_row_out[8];
+                    ftt::quantized::dot_tile<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}, 1>(
+                        bfp_all + bfp_m0, bfp_nt, bfp_rows[bfp_r], 0, {{ call.k }}LL, bfp_row_out);
+                    for (int bfp_i = 0; bfp_i < bfp_nt; ++bfp_i)
+                        bfp_out[bfp_r * {{ call.local_m_capacity }} + bfp_m0 + bfp_i] = bfp_row_out[bfp_i];
                 }
+            }
+        }
+        for (int bfp_r = 0; bfp_r < 4; ++bfp_r) {
+            if (!bfp_active[bfp_r]) continue;
+            const ftt::dim_t local_n_offsets = bfp_group * 4 + bfp_r;
+            for (ftt::dim_t bfp_i = 0; bfp_i < {{ call.local_m_capacity }}LL; ++bfp_i) {
+                const ftt::dim_t bfp_local_m = bfp_i;
+                ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, bfp_out[bfp_r * {{ call.local_m_capacity }} + bfp_i]);
             }
         }
     }

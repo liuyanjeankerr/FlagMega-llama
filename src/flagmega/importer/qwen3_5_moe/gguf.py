@@ -37,7 +37,8 @@ class Qwen35MoeGgufImporter:
     """Import text inference only; vision and speculative MTP stay out of scope."""
 
     def __init__(self, checkpoint, *, layer=None, revision=None, block_size=256, num_blocks=16,
-                 fused_shared_expert=True, packed_experts=True, execution_phase="decode", num_tokens=1):
+                 fused_shared_expert=True, packed_experts=True, execution_phase="decode", num_tokens=1,
+                 all_logits=False):
         if execution_phase not in ("decode", "prefill"):
             raise ImporterError("Qwen3.5 MoE execution_phase must be decode or prefill; it is not inferred from state.")
         if type(num_tokens) is not int or num_tokens <= 0 or execution_phase == "decode" and num_tokens != 1:
@@ -46,6 +47,10 @@ class Qwen35MoeGgufImporter:
         # the last row's (the next token after the chunk)
         self.execution_phase = execution_phase
         self.num_tokens = num_tokens
+        # prefill only: the logits of every row (perplexity / KL-divergence scoring), not only the last row's
+        if all_logits and execution_phase != "prefill":
+            raise ImporterError("all_logits applies to prefill programs.")
+        self.all_logits = bool(all_logits)
         self.checkpoint = checkpoint_from_path(checkpoint) if isinstance(checkpoint, (str, Path)) else checkpoint
         # False keeps the shared expert as separate graph ops (A/B baseline).
         self.fused_shared_expert = bool(fused_shared_expert)
@@ -424,7 +429,7 @@ class Qwen35MoeGgufImporter:
                     else:
                         paged = updated
                 norm = self.weight_at(importer.model_prefix + 'norm.weight', (c.hidden_size, ))
-                if importer.execution_phase == 'prefill' and tokens > 1:
+                if importer.execution_phase == 'prefill' and tokens > 1 and not importer.all_logits:
                     hidden = F.tensors.slice(hidden, starts=(tokens - 1, ), ends=(tokens, ), axes=(0, ),
                                              name='prefill_last_hidden')
                 hidden = rms_norm(hidden, norm, c.epsilon, name='final_norm')
@@ -433,13 +438,18 @@ class Qwen35MoeGgufImporter:
                 head = embedding if lm_key == emb_key else self.weight_at(lm_key, lm_info.shape)
                 logits = self.project(hidden, {lm_key: head}, {lm_key: lm_info}, lm_key, name='logits',
                                       output_dtype='float32')
-                token = F.nn.greedy_sample(logits, name='next_token')
+                last = logits
+                if importer.all_logits and tokens > 1:
+                    last = F.tensors.slice(logits, starts=(tokens - 1, ), ends=(tokens, ), axes=(0, ),
+                                           name='prefill_last_logits')
+                token = F.nn.greedy_sample(last, name='next_token')
                 self.function('main', (ids, entry_gdn, entry_paged), (logits, token, gdn, paged))
 
         metadata = {
             'architecture': 'Qwen3_5MoeForConditionalGeneration', 'model_type': 'qwen3_5_moe',
             'mode': 'decode-1' if self.execution_phase == 'decode' else 'prefill',
-            'execution_phase': self.execution_phase, 'tokens_per_call': self.num_tokens, 'scope': 'text-decoder',
+            'execution_phase': self.execution_phase, 'tokens_per_call': self.num_tokens, 'all_logits': self.all_logits,
+            'scope': 'text-decoder',
             'revision': self.revision,
             'model_prefix': self.model_prefix, 'num_hidden_layers': len(self.layers), 'source_num_hidden_layers':
             c.num_hidden_layers, 'imported_layer_indices': self.layers, 'layer_types': tuple(c.layer_types[i]

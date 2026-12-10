@@ -223,30 +223,34 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             if (ftt_unit < ftt_routed_units) {
                 const ftt::dim_t ftt_e = ftt_g_active[ftt_unit / ftt_per_expert];
                 const ftt::dim_t ftt_first = (ftt_unit % ftt_per_expert) * ftt_g_chunk_c;
+                // relaxed: the expert's tokens interleaved per pair once per unit
+                const int ftt_unit_nt = static_cast<int>(ftt_g_begin[ftt_e + 1] - ftt_g_begin[ftt_e]);
+                const ftt_prep_t *ftt_unit_tok[{{ N }}];
+                for (int ftt_j = 0; ftt_j < ftt_unit_nt; ++ftt_j)
+                    ftt_unit_tok[ftt_j] = &ftt_prep[ftt_g_assign[ftt_g_begin[ftt_e] + ftt_j] / {{ call.top_k }}LL];
+                const bool ftt_relaxed_unit = ftt::quantized::prefill_relaxed();
+                const auto ftt_unit_pairs = ftt_relaxed_unit
+                    ? ftt::quantized::relaxed_tokens<ftt::quantized::encoding::{{ ENC }}, 5>(ftt_unit_tok, ftt_unit_nt, {{ call.hidden }}LL)
+                    : ftt::quantized::detail_relaxed_pairs{};
                 FTT_NO_UNROLL
                 for (ftt::dim_t ftt_r = ftt_first; ftt_r < ftt_first + ftt_g_chunk_c; ftt_r += 4) {
                     ftt::quantized::prefetch_bytes(ftt_g_gate_row(ftt_e, ftt_r) + 4096LL);
                     ftt::quantized::prefetch_bytes(ftt_g_up_row(ftt_e, ftt_r) + 4096LL);
-                    if (ftt::quantized::prefill_relaxed()) {
-                        // relaxed: 4 gate (or up) rows x up to 4 tokens per i8mm tile
-                        for (ftt::dim_t ftt_a0 = ftt_g_begin[ftt_e]; ftt_a0 < ftt_g_begin[ftt_e + 1]; ftt_a0 += 4) {
-                            const int ftt_nt = static_cast<int>(std::min<ftt::dim_t>(4, ftt_g_begin[ftt_e + 1] - ftt_a0));
-                            const ftt_prep_t *ftt_tile[4];
-                            for (int ftt_j = 0; ftt_j < ftt_nt; ++ftt_j)
-                                ftt_tile[ftt_j] = &ftt_prep[ftt_g_assign[ftt_a0 + ftt_j] / {{ call.top_k }}LL];
-                            float ftt_gates[16];
-                            float ftt_ups[16];
-                            ftt::quantized::dot_tile_4rows<ftt::quantized::encoding::{{ ENC }}>(
-                                ftt_tile, ftt_nt, ftt_g_gate_row(ftt_e, ftt_r), ftt_g_gateup_stride, {{ call.hidden }}LL, ftt_gates);
-                            ftt::quantized::dot_tile_4rows<ftt::quantized::encoding::{{ ENC }}>(
-                                ftt_tile, ftt_nt, ftt_g_up_row(ftt_e, ftt_r), ftt_g_gateup_stride, {{ call.hidden }}LL, ftt_ups);
-                            for (int ftt_i = 0; ftt_i < 4; ++ftt_i)
-                                for (int ftt_j = 0; ftt_j < ftt_nt; ++ftt_j) {
-                                    const ftt::dim_t ftt_ts = ftt_g_assign[ftt_a0 + ftt_j];
-                                    ftt_g_activated[ftt_ts / {{ call.top_k }}LL][ftt_ts % {{ call.top_k }}LL][ftt_r + ftt_i] =
-                                        ftt::silu(ftt_gates[ftt_i * 4 + ftt_j]) * ftt_ups[ftt_i * 4 + ftt_j];
-                                }
-                        }
+                    if (ftt_relaxed_unit) {
+                        float ftt_gates[4 * {{ N }}];
+                        float ftt_ups[4 * {{ N }}];
+                        ftt::quantized::relaxed_rows4<ftt::quantized::encoding::{{ ENC }}>(
+                            ftt_unit_pairs, ftt_unit_tok, ftt_g_gate_row(ftt_e, ftt_r), ftt_g_gateup_stride,
+                            {{ call.hidden }}LL, ftt_gates, ftt_unit_nt);
+                        ftt::quantized::relaxed_rows4<ftt::quantized::encoding::{{ ENC }}>(
+                            ftt_unit_pairs, ftt_unit_tok, ftt_g_up_row(ftt_e, ftt_r), ftt_g_gateup_stride,
+                            {{ call.hidden }}LL, ftt_ups, ftt_unit_nt);
+                        for (int ftt_i = 0; ftt_i < 4; ++ftt_i)
+                            for (int ftt_j = 0; ftt_j < ftt_unit_nt; ++ftt_j) {
+                                const ftt::dim_t ftt_ts = ftt_g_assign[ftt_g_begin[ftt_e] + ftt_j];
+                                ftt_g_activated[ftt_ts / {{ call.top_k }}LL][ftt_ts % {{ call.top_k }}LL][ftt_r + ftt_i] =
+                                    ftt::silu(ftt_gates[ftt_i * ftt_unit_nt + ftt_j]) * ftt_ups[ftt_i * ftt_unit_nt + ftt_j];
+                            }
                         continue;
                     }
                     // the expert's tokens in groups of up to 8: each weight row is decoded once per group
@@ -277,27 +281,31 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                 FTT_NO_UNROLL
                 for (ftt::dim_t ftt_base = ftt_first; ftt_base < ftt_first + ftt_g_chunk_c; ftt_base += 4) {
                     if (ftt::quantized::prefill_relaxed()) {
-                        for (ftt::dim_t ftt_t0 = 0; ftt_t0 < {{ N }}LL; ftt_t0 += 4) {
-                            const int ftt_nt = static_cast<int>(std::min<ftt::dim_t>(4, {{ N }}LL - ftt_t0));
-                            const ftt_sprep_t *ftt_tile[4];
-                            for (int ftt_j = 0; ftt_j < ftt_nt; ++ftt_j)
-                                ftt_tile[ftt_j] = &ftt_sprep[ftt_t0 + ftt_j];
-                            float ftt_shared_gates[16];
-                            float ftt_shared_ups[16];
-                            ftt::quantized::dot_tile_4rows<ftt::quantized::encoding::{{ call.shared_weight_encoding.lower() }}>(
-                                ftt_tile, ftt_nt, ftt_gshared_gate + ftt_base * {{ call.shared_gate_row_bytes }}LL,
-                                {{ call.shared_gate_row_bytes }}LL, {{ call.hidden }}LL, ftt_shared_gates);
-                            ftt::quantized::dot_tile_4rows<ftt::quantized::encoding::{{ call.shared_weight_encoding.lower() }}>(
-                                ftt_tile, ftt_nt, ftt_gshared_up + ftt_base * {{ call.shared_gate_row_bytes }}LL,
-                                {{ call.shared_gate_row_bytes }}LL, {{ call.hidden }}LL, ftt_shared_ups);
-                            for (int ftt_i = 0; ftt_i < 4; ++ftt_i)
-                                for (int ftt_j = 0; ftt_j < ftt_nt; ++ftt_j) {
-                                    const float ftt_shared_glu = ftt::to_float(ftt::to_bfloat16(
-                                        ftt::silu(ftt_shared_gates[ftt_i * 4 + ftt_j]) * ftt_shared_ups[ftt_i * 4 + ftt_j]));
-                                    ftt_g_shared_activated[ftt_t0 + ftt_j][ftt_base + ftt_i] =
-                                        ftt::to_float(ftt::to_bfloat16(ftt_shared_glu * ftt_g_shared_scale[ftt_t0 + ftt_j]));
-                                }
+                        static thread_local const ftt_sprep_t *ftt_s_tok[{{ N }}];
+                        static thread_local ftt::quantized::detail_relaxed_pairs ftt_s_pairs;
+                        static thread_local const void *ftt_s_built_for = nullptr;
+                        if (ftt_s_built_for != static_cast<const void *>(&ftt_sprep[0]) || ftt_base == ftt_first) {
+                            for (int ftt_j = 0; ftt_j < {{ N }}; ++ftt_j)
+                                ftt_s_tok[ftt_j] = &ftt_sprep[ftt_j];
+                            ftt_s_pairs = ftt::quantized::relaxed_tokens<ftt::quantized::encoding::{{ call.shared_weight_encoding.lower() }}, 6>(
+                                ftt_s_tok, {{ N }}, {{ call.hidden }}LL);
+                            ftt_s_built_for = static_cast<const void *>(&ftt_sprep[0]);
                         }
+                        float ftt_shared_gates[4 * {{ N }}];
+                        float ftt_shared_ups[4 * {{ N }}];
+                        ftt::quantized::relaxed_rows4<ftt::quantized::encoding::{{ call.shared_weight_encoding.lower() }}>(
+                            ftt_s_pairs, ftt_s_tok, ftt_gshared_gate + ftt_base * {{ call.shared_gate_row_bytes }}LL,
+                            {{ call.shared_gate_row_bytes }}LL, {{ call.hidden }}LL, ftt_shared_gates, {{ N }});
+                        ftt::quantized::relaxed_rows4<ftt::quantized::encoding::{{ call.shared_weight_encoding.lower() }}>(
+                            ftt_s_pairs, ftt_s_tok, ftt_gshared_up + ftt_base * {{ call.shared_gate_row_bytes }}LL,
+                            {{ call.shared_gate_row_bytes }}LL, {{ call.hidden }}LL, ftt_shared_ups, {{ N }});
+                        for (int ftt_i = 0; ftt_i < 4; ++ftt_i)
+                            for (int ftt_j = 0; ftt_j < {{ N }}; ++ftt_j) {
+                                const float ftt_shared_glu = ftt::to_float(ftt::to_bfloat16(
+                                    ftt::silu(ftt_shared_gates[ftt_i * {{ N }} + ftt_j]) * ftt_shared_ups[ftt_i * {{ N }} + ftt_j]));
+                                ftt_g_shared_activated[ftt_j][ftt_base + ftt_i] =
+                                    ftt::to_float(ftt::to_bfloat16(ftt_shared_glu * ftt_g_shared_scale[ftt_j]));
+                            }
                         continue;
                     }
                     for (ftt::dim_t ftt_t0 = 0; ftt_t0 < {{ N }}LL; ftt_t0 += 8) {
@@ -343,6 +351,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             &ftt_g_shared_activated[0][0], {{ call.shared_intermediate }}LL, 0, 1));
         static thread_local ftt_sdprep_t ftt_sdprep[{{ N }}];
         bool ftt_sdprep_ready = false;
+        bool ftt_sd_pairs_ready = false;
 {% endif %}
         const ftt::dim_t ftt_per_expert = {{ call.hidden }}LL / ftt_g_chunk_d;
         const ftt::dim_t ftt_routed_units = ftt_g_n_active * ftt_per_expert;
@@ -365,27 +374,29 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                         ftt_dprep_ready[ftt_ts] = true;
                     }
                 }
+                const int ftt_dunit_nt = static_cast<int>(ftt_g_begin[ftt_e + 1] - ftt_g_begin[ftt_e]);
+                const ftt_dprep_t *ftt_dunit_tok[{{ N }} * {{ call.top_k }}];
+                for (int ftt_j = 0; ftt_j < ftt_dunit_nt; ++ftt_j)
+                    ftt_dunit_tok[ftt_j] = &ftt_dprep[ftt_g_assign[ftt_g_begin[ftt_e] + ftt_j]];
+                const bool ftt_relaxed_dunit = ftt::quantized::prefill_relaxed();
+                const auto ftt_dunit_pairs = ftt_relaxed_dunit
+                    ? ftt::quantized::relaxed_tokens<ftt::quantized::encoding::{{ DENC }}, 7>(ftt_dunit_tok, ftt_dunit_nt, {{ call.intermediate }}LL)
+                    : ftt::quantized::detail_relaxed_pairs{};
                 FTT_NO_UNROLL
                 for (ftt::dim_t ftt_h = ftt_first; ftt_h < ftt_first + ftt_g_chunk_d; ftt_h += 4) {
                     ftt::quantized::prefetch_bytes(ftt_g_down_row(ftt_e, ftt_h) + 4096LL);
-                    if (ftt::quantized::prefill_relaxed()) {
-                        for (ftt::dim_t ftt_a0 = ftt_g_begin[ftt_e]; ftt_a0 < ftt_g_begin[ftt_e + 1]; ftt_a0 += 4) {
-                            const int ftt_nt = static_cast<int>(std::min<ftt::dim_t>(4, ftt_g_begin[ftt_e + 1] - ftt_a0));
-                            const ftt_dprep_t *ftt_tile[4];
-                            for (int ftt_j = 0; ftt_j < ftt_nt; ++ftt_j)
-                                ftt_tile[ftt_j] = &ftt_dprep[ftt_g_assign[ftt_a0 + ftt_j]];
-                            float ftt_downs[16];
-                            ftt::quantized::dot_tile_4rows<ftt::quantized::encoding::{{ DENC }}>(
-                                ftt_tile, ftt_nt, ftt_g_down_row(ftt_e, ftt_h), {{ call.down_row_bytes }}LL,
-                                {{ call.intermediate }}LL, ftt_downs);
-                            for (int ftt_i = 0; ftt_i < 4; ++ftt_i)
-                                for (int ftt_j = 0; ftt_j < ftt_nt; ++ftt_j) {
-                                    const ftt::dim_t ftt_ts = ftt_g_assign[ftt_a0 + ftt_j];
-                                    const ftt::dim_t ftt_t = ftt_ts / {{ call.top_k }}LL;
-                                    const ftt::dim_t ftt_s = ftt_ts % {{ call.top_k }}LL;
-                                    ftt_g_partial[ftt_t][ftt_s][ftt_h + ftt_i] = ftt_g_scores[ftt_t][ftt_s] * ftt_downs[ftt_i * 4 + ftt_j];
-                                }
-                        }
+                    if (ftt_relaxed_dunit) {
+                        float ftt_downs[4 * {{ N }} * {{ call.top_k }}];
+                        ftt::quantized::relaxed_rows4<ftt::quantized::encoding::{{ DENC }}>(
+                            ftt_dunit_pairs, ftt_dunit_tok, ftt_g_down_row(ftt_e, ftt_h), {{ call.down_row_bytes }}LL,
+                            {{ call.intermediate }}LL, ftt_downs, ftt_dunit_nt);
+                        for (int ftt_i = 0; ftt_i < 4; ++ftt_i)
+                            for (int ftt_j = 0; ftt_j < ftt_dunit_nt; ++ftt_j) {
+                                const ftt::dim_t ftt_ts = ftt_g_assign[ftt_g_begin[ftt_e] + ftt_j];
+                                const ftt::dim_t ftt_t = ftt_ts / {{ call.top_k }}LL;
+                                const ftt::dim_t ftt_s = ftt_ts % {{ call.top_k }}LL;
+                                ftt_g_partial[ftt_t][ftt_s][ftt_h + ftt_i] = ftt_g_scores[ftt_t][ftt_s] * ftt_downs[ftt_i * ftt_dunit_nt + ftt_j];
+                            }
                         continue;
                     }
                     for (ftt::dim_t ftt_a0 = ftt_g_begin[ftt_e]; ftt_a0 < ftt_g_begin[ftt_e + 1]; ftt_a0 += 8) {
@@ -420,20 +431,22 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                 for (ftt::dim_t ftt_h = ftt_first; ftt_h < ftt_first + ftt_g_chunk_d; ftt_h += 4) {
                     ftt::quantized::prefetch_bytes(ftt_gshared_down + ftt_h * {{ call.shared_down_row_bytes }}LL + 4096LL);
                     if (ftt::quantized::prefill_relaxed()) {
-                        for (ftt::dim_t ftt_t0 = 0; ftt_t0 < {{ N }}LL; ftt_t0 += 4) {
-                            const int ftt_nt = static_cast<int>(std::min<ftt::dim_t>(4, {{ N }}LL - ftt_t0));
-                            const ftt_sdprep_t *ftt_tile[4];
-                            for (int ftt_j = 0; ftt_j < ftt_nt; ++ftt_j)
-                                ftt_tile[ftt_j] = &ftt_sdprep[ftt_t0 + ftt_j];
-                            float ftt_shared_downs[16];
-                            ftt::quantized::dot_tile_4rows<ftt::quantized::encoding::{{ call.shared_down_weight_encoding.lower() }}>(
-                                ftt_tile, ftt_nt, ftt_gshared_down + ftt_h * {{ call.shared_down_row_bytes }}LL,
-                                {{ call.shared_down_row_bytes }}LL, {{ call.shared_intermediate }}LL, ftt_shared_downs);
-                            for (int ftt_i = 0; ftt_i < 4; ++ftt_i)
-                                for (int ftt_j = 0; ftt_j < ftt_nt; ++ftt_j)
-                                    ftt_g_shared_out[ftt_t0 + ftt_j][ftt_h + ftt_i] =
-                                        ftt::to_float(ftt::to_bfloat16(ftt_shared_downs[ftt_i * 4 + ftt_j]));
+                        static thread_local const ftt_sdprep_t *ftt_sd_tok[{{ N }}];
+                        static thread_local ftt::quantized::detail_relaxed_pairs ftt_sd_pairs;
+                        if (!ftt_sd_pairs_ready) {
+                            for (int ftt_j = 0; ftt_j < {{ N }}; ++ftt_j)
+                                ftt_sd_tok[ftt_j] = &ftt_sdprep[ftt_j];
+                            ftt_sd_pairs = ftt::quantized::relaxed_tokens<ftt::quantized::encoding::{{ call.shared_down_weight_encoding.lower() }}, 8>(
+                                ftt_sd_tok, {{ N }}, {{ call.shared_intermediate }}LL);
+                            ftt_sd_pairs_ready = true;
                         }
+                        float ftt_shared_downs[4 * {{ N }}];
+                        ftt::quantized::relaxed_rows4<ftt::quantized::encoding::{{ call.shared_down_weight_encoding.lower() }}>(
+                            ftt_sd_pairs, ftt_sd_tok, ftt_gshared_down + ftt_h * {{ call.shared_down_row_bytes }}LL,
+                            {{ call.shared_down_row_bytes }}LL, {{ call.shared_intermediate }}LL, ftt_shared_downs, {{ N }});
+                        for (int ftt_i = 0; ftt_i < 4; ++ftt_i)
+                            for (int ftt_j = 0; ftt_j < {{ N }}; ++ftt_j)
+                                ftt_g_shared_out[ftt_j][ftt_h + ftt_i] = ftt::to_float(ftt::to_bfloat16(ftt_shared_downs[ftt_i * {{ N }} + ftt_j]));
                         continue;
                     }
                     for (ftt::dim_t ftt_t0 = 0; ftt_t0 < {{ N }}LL; ftt_t0 += 8) {

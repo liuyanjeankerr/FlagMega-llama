@@ -1118,7 +1118,110 @@ void mmla_tile_4x4(const unsigned char *rows, dim_t row_stride, const signed cha
         }
 }
 
+// ---- relaxed tile v2: activations interleaved per token pair once, 4 weight rows x up to 8 tokens ----
+// Per token pair and 32-element block: the four SMMLA operands (8 elements of each token side by side, 64 bytes) and
+// the scales as [s0, s1, s0, s1]. Same products, sums and fma order as mmla_tile_4x4: results are bit-identical to
+// it; only the operand preparation moves out of the row loop.
+struct relaxed_pairs {
+    const signed char *codes = nullptr;  // [pair][block][64]
+    const float *scales = nullptr;       // [pair][block][4]
+    dim_t blocks = 0;
+    int pairs = 0;
+};
+
+template <int Pool>
+FTT_DEVICE_INLINE relaxed_pairs build_pairs(const signed char *const *values, const float *const *scales, int nt, dim_t k) {
+    thread_local std::vector<signed char> codes;
+    thread_local std::vector<float> pair_scales;
+    const dim_t blocks = k / 32;
+    const int pairs = (nt + 1) / 2;
+    if (codes.size() < static_cast<size_t>(pairs * blocks * 64)) {
+        codes.resize(static_cast<size_t>(pairs * blocks * 64));
+        pair_scales.resize(static_cast<size_t>(pairs * blocks * 4));
+    }
+    for (int pr = 0; pr < pairs; ++pr) {
+        const int t0 = 2 * pr, t1 = 2 * pr + 1 < nt ? 2 * pr + 1 : 2 * pr;  // an odd tail pairs the last token with itself
+        for (dim_t b = 0; b < blocks; ++b) {
+            const signed char *v0 = values[t0] + b * 32, *v1 = values[t1] + b * 32;
+            const int8x16_t first0 = vld1q_s8(v0), second0 = vld1q_s8(v0 + 16);
+            const int8x16_t first1 = vld1q_s8(v1), second1 = vld1q_s8(v1 + 16);
+            signed char *dst = codes.data() + (pr * blocks + b) * 64;
+            vst1q_s8(dst, vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(first0), vreinterpretq_s64_s8(first1))));
+            vst1q_s8(dst + 16, vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(first0), vreinterpretq_s64_s8(first1))));
+            vst1q_s8(dst + 32, vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(second0), vreinterpretq_s64_s8(second1))));
+            vst1q_s8(dst + 48, vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(second0), vreinterpretq_s64_s8(second1))));
+            float *sc = pair_scales.data() + (pr * blocks + b) * 4;
+            sc[0] = scales[t0][b];
+            sc[1] = scales[t1][b];
+            sc[2] = scales[t0][b];
+            sc[3] = scales[t1][b];
+        }
+    }
+    return {codes.data(), pair_scales.data(), blocks, pairs};
+}
+
+// out[r * 8 + t] for 4 rows and the 2 * np tokens of pairs [p0, p0 + np), np <= 4.
+template <encoding Format, int NP>
+FTT_TARGET_I8MM
+void mmla_rows4_pairs(const unsigned char *rows, dim_t row_stride, const relaxed_pairs &pairs, int p0, dim_t k,
+                      float *out) {
+    float32x4_t acc[2][NP];
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < NP; ++j)
+            acc[i][j] = vdupq_n_f32(0.0f);
+    const dim_t blocks = k / 32;
+    for (dim_t b = 0; b < blocks; ++b) {
+        int8x16_t w[2][4];
+        float32x4_t dvec[2];
+        for (int rp = 0; rp < 2; ++rp) {
+            int8x16_t low0, high0, low1, high1;
+            const unsigned char *b0 = rows + (2 * rp) * row_stride + b * block_bytes<Format>();
+            const unsigned char *b1 = b0 + row_stride;
+            block_codes<Format>(b0, low0, high0);
+            block_codes<Format>(b1, low1, high1);
+            w[rp][0] = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(low0), vreinterpretq_s64_s8(low1)));
+            w[rp][1] = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(low0), vreinterpretq_s64_s8(low1)));
+            w[rp][2] = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(high0), vreinterpretq_s64_s8(high1)));
+            w[rp][3] = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(high0), vreinterpretq_s64_s8(high1)));
+            const float d0 = static_cast<float>(*reinterpret_cast<const __fp16 *>(b0));
+            const float d1 = static_cast<float>(*reinterpret_cast<const __fp16 *>(b1));
+            dvec[rp] = (float32x4_t){d0, d0, d1, d1};
+        }
+        for (int j = 0; j < NP; ++j) {
+            const signed char *x = pairs.codes + ((p0 + j) * pairs.blocks + b) * 64;
+            const int8x16_t x0 = vld1q_s8(x), x1 = vld1q_s8(x + 16), x2 = vld1q_s8(x + 32), x3 = vld1q_s8(x + 48);
+            const float32x4_t svec = vld1q_f32(pairs.scales + ((p0 + j) * pairs.blocks + b) * 4);
+            for (int rp = 0; rp < 2; ++rp) {
+                int32x4_t sum = neon_smmla(vdupq_n_s32(0), w[rp][0], x0);
+                sum = neon_smmla(sum, w[rp][1], x1);
+                sum = neon_smmla(sum, w[rp][2], x2);
+                sum = neon_smmla(sum, w[rp][3], x3);
+                acc[rp][j] = vfmaq_f32(acc[rp][j], vcvtq_f32_s32(sum), vmulq_f32(dvec[rp], svec));
+            }
+        }
+    }
+    for (int rp = 0; rp < 2; ++rp)
+        for (int j = 0; j < NP; ++j) {
+            out[(2 * rp) * 8 + 2 * j] = vgetq_lane_f32(acc[rp][j], 0);
+            out[(2 * rp) * 8 + 2 * j + 1] = vgetq_lane_f32(acc[rp][j], 1);
+            out[(2 * rp + 1) * 8 + 2 * j] = vgetq_lane_f32(acc[rp][j], 2);
+            out[(2 * rp + 1) * 8 + 2 * j + 1] = vgetq_lane_f32(acc[rp][j], 3);
+        }
+}
+
 } // namespace detail
+#endif
+
+#if defined(FTT_QUANTIZED_INT8)
+struct detail_relaxed_pairs {
+    detail::relaxed_pairs pairs;
+    int count = 0;
+};
+#else
+struct detail_relaxed_pairs {
+    struct { const signed char *codes = nullptr; int pairs = 0; } pairs;
+    int count = 0;
+};
 #endif
 
 // Quantizes once per kernel so every weight row of the call shares it. The
@@ -1316,6 +1419,69 @@ FTT_DEVICE_INLINE void dot_tile_4rows(const prepared_source<T> *const *prepared,
         for (int t = 0; t < nt; ++t)
             out[r * 4 + t] = row_out[t];
     }
+}
+
+// Relaxed v2 front end: the prepared tokens of one call (or of one expert) interleaved per pair, then 4 weight rows
+// against all of them. Caller: relaxed_tokens<Format, Pool>(prepared, nt, k) once, relaxed_rows4(...) per row group.
+template <encoding Format, int Pool, class T>
+FTT_DEVICE_INLINE detail_relaxed_pairs relaxed_tokens(const prepared_source<T> *const *prepared, int nt, dim_t k) {
+#if defined(FTT_QUANTIZED_INT8)
+    if constexpr (Format == encoding::q4_0 || Format == encoding::q8_0) {
+        bool ok = prefill_relaxed() && k % 32 == 0 && nt >= 1 && nt <= 512;
+        for (int t = 0; t < nt && ok; ++t)
+            ok = prepared[t]->values != nullptr;
+        if (ok) {
+            thread_local std::vector<const signed char *> values;
+            thread_local std::vector<const float *> scales;
+            values.resize(static_cast<size_t>(nt));
+            scales.resize(static_cast<size_t>(nt));
+            for (int t = 0; t < nt; ++t) {
+                values[static_cast<size_t>(t)] = prepared[t]->values;
+                scales[static_cast<size_t>(t)] = prepared[t]->scales;
+            }
+            return {detail::build_pairs<Pool>(values.data(), scales.data(), nt, k), nt};
+        }
+    }
+#endif
+    (void)prepared;
+    (void)k;
+    return {{}, nt};
+}
+
+// out[r * stride_out + t] for 4 weight rows (one stride) and every token of `tokens` (out row stride = stride_out).
+// Without a relaxed pair set (format, CPU or FTT_PREFILL_RELAXED) it takes the exact dot_tile.
+template <encoding Format, class T>
+FTT_DEVICE_INLINE void relaxed_rows4(const detail_relaxed_pairs &tokens, const prepared_source<T> *const *prepared,
+                                     const unsigned char *rows, dim_t row_stride, dim_t k, float *out, int stride_out) {
+#if defined(FTT_QUANTIZED_INT8)
+    if constexpr (Format == encoding::q4_0 || Format == encoding::q8_0) {
+        if (tokens.pairs.codes != nullptr) {
+            float tile[32];
+            for (int p0 = 0; p0 < tokens.pairs.pairs; p0 += 4) {
+                const int np = tokens.pairs.pairs - p0 < 4 ? tokens.pairs.pairs - p0 : 4;
+                switch (np) {
+                case 1: detail::mmla_rows4_pairs<Format, 1>(rows, row_stride, tokens.pairs, p0, k, tile); break;
+                case 2: detail::mmla_rows4_pairs<Format, 2>(rows, row_stride, tokens.pairs, p0, k, tile); break;
+                case 3: detail::mmla_rows4_pairs<Format, 3>(rows, row_stride, tokens.pairs, p0, k, tile); break;
+                default: detail::mmla_rows4_pairs<Format, 4>(rows, row_stride, tokens.pairs, p0, k, tile); break;
+                }
+                const int t_end = 2 * (p0 + np) < tokens.count ? 2 * (p0 + np) : tokens.count;
+                for (int r = 0; r < 4; ++r)
+                    for (int t = 2 * p0; t < t_end; ++t)
+                        out[r * stride_out + t] = tile[r * 8 + (t - 2 * p0)];
+            }
+            return;
+        }
+    }
+#endif
+    for (int r = 0; r < 4; ++r)
+        for (int t0 = 0; t0 < tokens.count; t0 += 8) {
+            const int nt = tokens.count - t0 < 8 ? tokens.count - t0 : 8;
+            float row_out[8];
+            dot_tile<Format, 1>(prepared + t0, nt, rows + r * row_stride, 0, k, row_out);
+            for (int t = 0; t < nt; ++t)
+                out[r * stride_out + t0 + t] = row_out[t];
+        }
 }
 
 // Stream prefetch for the weight-row loops the kernels render: the artifact's
