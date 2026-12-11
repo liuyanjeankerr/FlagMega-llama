@@ -10,8 +10,8 @@
 
 | 仓库 | 分支 | 提交 | 内容 |
 |---|---|---|---|
-| [`liuyanjeankerr/FlagMega-llama`](https://github.com/liuyanjeankerr/FlagMega-llama) | `arm-cpu-qwen35-moe` | `a39c068` | CPU 程序与 kernel；`scripts/arm_cpu/build_ggml.py` 一条命令构建；manifest 导出；share map；`libflagmega_rt` |
-| [`kevinzs2048/ggml-flagos`](https://github.com/kevinzs2048/ggml-flagos) | `cpu-aarch64-flagmega-provider` | `fcfa216` | cpu-aarch64 provider：ggml 图 ↔ FlagMega 程序、prefill chunk 规划、KV 和 GDN 状态的放置 |
+| [`liuyanjeankerr/FlagMega-llama`](https://github.com/liuyanjeankerr/FlagMega-llama) | `arm-cpu-qwen35-moe` | `a39c068`（报告在其后的提交里） | CPU 程序与 kernel；`scripts/arm_cpu/build_ggml.py` 一条命令构建；manifest 导出；share map；`libflagmega_rt` |
+| [`kevinzs2048/ggml-flagos`](https://github.com/kevinzs2048/ggml-flagos) | `cpu-aarch64-flagmega-provider` | `81be265` | cpu-aarch64 provider：ggml 图 ↔ FlagMega 程序、prefill chunk 规划、KV 和 GDN 状态的放置 |
 | llama.cpp | ggml-flagos 子模块（`7a7142b20`） | — | 未修改 |
 
 下文数字凡未注明的，都是 2026-12-10 至 12-11 在板上实测的。
@@ -20,15 +20,17 @@
 
 | | llama.cpp + FlagMega（本方案） | llama.cpp 自带 CPU 实现 | 提升 |
 |---|---|---|---|
-| decode（llama-bench tg32） | **15.60 ± 0.03 tok/s** | tg20 13.95 ± 0.03 | **+12%** |
-| prefill pp128 | **93.84 ± 1.09 tok/s** | 43.14 ± 0.62 | **+118%** |
-| prefill pp512 | **80.81 ± 13.59 tok/s** | 48.35 | **+67%** |
-| prefill pp2048 | **75.66 ± 0.05 tok/s** | 49.71 | **+52%** |
+| decode（llama-bench tg32） | **15.64 ± 0.03 tok/s** | 14.15 ± 0.04 | **+11%** |
+| decode tg32 @ 4000 | **13.25 ± 0.04 tok/s** | 11.51 ± 0.30 | **+15%** |
+| prefill pp128 | **93.61 ± 1.21 tok/s** | 43.14 ± 0.62 | **+117%** |
+| prefill pp512 | **91.12 ± 0.25 tok/s** | 48.35 | **+88%** |
+| prefill pp2048 | **76.34 ± 0.55 tok/s** | 49.71 | **+54%** |
+| prefill pp4096 | **62.85 ± 0.13 tok/s** | 47.65 | **+32%** |
 | 正确性 | 精确模式下，313 token 的 prompt 生成 64 个 token：llama.cpp 进程里的输出和 FlagMega 独立运行**逐 token 相同** | | |
-| 精度（对 F32 参考的 KLD，FlagMega 独立运行时测得） | 精确 0.00300，放宽 0.00300；Top-1 97.6% / 97.4% | llama.cpp CPU：0.00320，Top-1 97.2% | KLD 低约 6% |
+| 精度（llama-perplexity，对 F32 参考的 KLD，llama.cpp 进程内） | 精确 0.002997，放宽 0.002997；Top-1 97.61% / 97.41% | 0.00320，Top-1 97.19% | KLD 低 6% |
 
-- llama.cpp 那一列的测试轮数不同：pp128 和 tg20 是 3 轮，pp512 和 pp2048 各测 1 次。
-- 本方案的 pp512 只测了 2 次，其中一次偏慢，所以 ±13.6 偏大，正式汇报前会补测。
+- 本方案一列都是 llama.cpp 进程内 llama-bench 的结果，每项 3 轮（2026-12-11）。
+- llama.cpp 一列：tg32 是 12-11 重测的，每项 5 轮；pp128 是 3 轮；pp512、pp2048、pp4096 各测 1 次（12-10）。
 - prefill 用放宽数值模式（`FTT_PREFILL_RELAXED=1`），见 §5 和 §6。
 
 ## 1. 架构
@@ -92,16 +94,22 @@ taskset -c 0,1,6-11 build/bin/llama-completion -m Qwen3.5-35B-A3B-Q4_0.gguf \
 
 ## 3. 结果
 
-### 3.1 llama.cpp 进程内（llama-bench，放宽模式，每项 2 次）
+### 3.1 llama.cpp 进程内 vs FlagMega 独立运行（放宽模式）
 
-| 测试 | 本方案 | FlagMega 独立运行（同一套程序） | llama.cpp 自带 |
+进程内是 llama-bench，每项 3 轮，2026-12-11。每次测试前清页缓存并整理内存。
+
+| 测试 | llama.cpp 进程内（本方案） | FlagMega 独立运行（同一套程序） | llama.cpp 自带 |
 |---|---|---|---|
-| pp128 | 93.84 ± 1.09 | 86.7（128×4 共 512 token） | 43.14 ± 0.62 |
-| pp512 | 80.81 ± 13.59 | 74.6（512×4 共 2048 token；GDN 卷积修改之前） | 48.35 |
-| pp2048 | 75.66 ± 0.05 | 74.3（128×16 共 2048 token；GDN 卷积修改之前） | 49.71 |
-| tg32 | 15.60 ± 0.03 | 15.4–15.6 | 13.95 ± 0.03（tg20） |
+| pp128 | 93.61 ± 1.21 | 86.7（128×4 共 512 token） | 43.14 ± 0.62 |
+| pp512 | 91.12 ± 0.25 | 74.6（512×4 共 2048 token；GDN 卷积修改之前） | 48.35 |
+| pp1024 | 85.90 ± 0.24 | — | 50.65 |
+| pp2048 | 76.34 ± 0.55 | 74.3（128×16 共 2048 token；GDN 卷积修改之前） | 49.71 |
+| pp4096 | 62.85 ± 0.13 | — | 47.65 |
+| tg32 | 15.64 ± 0.03 | 15.4–15.6 | 14.15 ± 0.04 |
 
-- **llama.cpp 进程内与独立运行持平**。独立运行那一列的 token 数和调用拆分与 llama-bench 不同；pp512 和 pp2048 两行的独立运行数据还是 GDN 卷积修改之前测的。所以这一列只能说明两者大致持平，不能据此说进程内更快。
+- **进程内与独立运行持平或更快**。独立运行那一列的 token 数和调用拆分与 llama-bench 不同，pp512 和 pp2048 两行还是 GDN 卷积修改之前测的。所以这一列只能说明大致持平，进程内更快的那部分主要来自之后的 kernel 改动，不是接入方式带来的。
+- **12-10 的第一组进程内数据**（每项 2 轮）：pp128 93.84 ± 1.09，pp512 80.81 ± 13.59（其中一轮偏慢），pp2048 75.66 ± 0.05，tg32 15.60 ± 0.03。上表的 3 轮重测里，pp512 稳定在 91.12。
+- **llama.cpp 自带 tg32 的异常值**：12-11 第一次测得 8.84 ± 2.41，重测得 9.80 ± 2.42。这两次 tg32 @0 都是进程里的第一项测试。把它放到第二、三项后，两次分别得到 14.15 ± 0.04 和 14.29 ± 0.03，上表取较低的 14.15。12-10 测得的 tg20 是 13.95 ± 0.03。
 - **大页修复前后差别很大**：修复前进程内只有 59–64 tok/s。原因是 llama.cpp 加载时对整个 GGUF 做了 `MAP_POPULATE`，把 rdata 池挤进 swap、拆散了大页，系统里只剩约 8.7 GB 匿名大页，而 rdata 池本身有 18.56 GiB。现在改为加载完成后再填池子（§9 第 9 项）。
 - **精确模式**（prefill 与 decode 逐位一致）：llama-completion 里 313 token 的 prompt，prefill 34.1 tok/s，decode 14.95 tok/s。
 
@@ -117,20 +125,25 @@ FlagMega 独立运行内部的自洽检查如下（2048 token，prefill 与 deco
 - 精确模式下四项都逐位相同。
 - greedy 64 token 时，prefill 路径和 decode 路径输出相同，md5 都是 `b42ffb52`。
 
-### 3.3 随上下文长度变化（FlagMega 独立运行，12-10；prefill kernel 是本轮优化之前的版本）
+### 3.3 随上下文长度变化
 
 | prefill（tok/s） | pp512 | pp1K | pp2K | pp4K | pp8K | pp16K |
 |---|---|---|---|---|---|---|
-| FlagMega 放宽（旧 kernel） | 64.15 | 61.92 | 57.01 | 48.94 | 38.09 | 25.69 |
-| llama.cpp | 48.35 | 50.65 | 49.71 | 47.65 | 43.96 | 37.49 |
+| **llama.cpp 进程内，放宽（本轮 kernel，12-11）** | **91.12** | **85.90** | **76.34** | **62.85** | — | — |
+| FlagMega 独立运行，放宽（旧 kernel，12-10） | 64.15 | 61.92 | 57.01 | 48.94 | 38.09 | 25.69 |
+| llama.cpp 自带（12-10） | 48.35 | 50.65 | 49.71 | 47.65 | 43.96 | 37.49 |
 
-| decode（tok/s） | @0 | @1K | @4K | @8K | @16K |
-|---|---|---|---|---|---|
-| FlagMega | 15.53 | 15.31 | 13.45 | 11.58 | 8.90 |
-| llama.cpp tg32 | 13.95 | 13.46 | 11.65 | 9.94 | 7.26 |
+| decode（tok/s） | @0 | @1K | @2K | @4K | @8K | @16K |
+|---|---|---|---|---|---|---|
+| **llama.cpp 进程内（tg32，12-11）** | **15.64** | **14.98** | **14.37** | **13.25**（@4000） | — | — |
+| FlagMega 独立运行（12-10） | 15.53 | 15.31 | — | 13.45 | 11.58 | 8.90 |
+| llama.cpp 自带 tg32（12-11） | 14.15 | 13.33 | 12.53 | 11.51（@4000） | — | — |
+| llama.cpp 自带 tg32（12-10） | 13.95（tg20） | 13.46 | — | 11.65 | 9.94 | 7.26 |
 
-- decode 在每个上下文长度下都领先，上下文越长领先越多，@16K 快 23%。
-- prefill 在 8K 以上落后。原因在 attention：prefill 时每个 (head, query token) 都单独走完整段上下文。下一步要把一个 chunk 的 query 当作矩阵一起算（§10）。
+- 进程内的测试只到 4K：当前构建的 KV 容量是 4096（§2）。8K 和 16K 只有独立运行的数据。
+- 进程内 decode 在每个深度都领先 llama.cpp：@0 快 11%，@4000 快 15%。独立运行 12-10 的数据里，@16K 快 23%。
+- 进程内 decode 比独立运行在 @1K 慢 2%，@4K 慢 1.5%；两者的 token 数和测法不同（llama-bench tg32 对比 `ctx_bench.py`），还没有在同一测法下对比。
+- 进程内 prefill 在 4K 时领先 32%，但随长度下降得比 llama.cpp 快。按独立运行旧 kernel 的趋势，8K 以上会落后。原因在 attention：prefill 时每个 (head, query token) 都单独走完整段上下文。下一步要把一个 chunk 的 query 当作矩阵一起算（§10）。
 
 ## 4. Decode：时间花在哪，上限在哪
 
@@ -175,25 +188,37 @@ FlagMega 独立运行内部的自洽检查如下（2048 token，prefill 与 deco
 
 这部分的优化放到入口工作完成之后继续做（§10）。
 
-## 6. 精度
+## 6. 精度：llama.cpp 进程内 vs FlagMega 独立运行
 
-**参考**：同一份 Q4_0 权重反量化成 F32，在 llama.cpp CPU 后端上跑出的结果（142 GB）。llama.cpp 直接跑 Q4_0 文件不能当参考，因为它会把激活量化成 Q8。这和 Hexagon 报告的口径一致。
+**参考**：同一份 Q4_0 权重反量化成 F32（`llama-quantize --allow-requantize ... F32`，142 GB），在 llama.cpp CPU 后端上跑出的 logits，作为 `--kl-divergence-base`。llama.cpp 直接跑 Q4_0 文件不能当参考，因为它会把激活量化成 Q8。这和 Hexagon 报告的口径一致。
 
-**语料**：wikitext-2，`n_ctx 4096`，2 段，每段打分后半段，共 4094 个位置。下表在 FlagMega 独立运行下测得：
+**测法**：wikitext-2，上下文 4096，2 段，每段打分后半段，共 4094 个位置。两种运行方式用同一份 F32 参考数据：
+- **llama.cpp 进程内**：`llama-perplexity -c 4096 -b 4096 -ub 512 --chunks 2 --kl-divergence`，用 all-logits 版本的程序（decode + prefill 128/32/8），每个 ubatch 按 4 × 128 的 chunk 执行。
+- **FlagMega 独立运行**：`scripts/arm_cpu/kld_fm.py` 直接调用同一套程序，读同一个 F32 参考文件计算。
 
-| 运行 | KLD 均值 | 中位 | p99 | 最大 | Top-1 | PPL |
-|---|---|---|---|---|---|---|
-| F32 参考 | — | — | — | — | — | 6.8136 |
-| FlagMega decode / 精确 prefill（两者逐位相同） | 0.00300 | 0.00125 | 0.0275 | 0.318 | 97.61% | 6.8096 |
-| FlagMega 放宽 prefill（本轮 kernel） | 0.00300 | 0.00136 | 0.0276 | 0.135 | 97.41% | 6.8383 |
-| FlagMega 放宽 prefill（上一版 kernel） | 0.00328 | 0.00129 | 0.0264 | 0.996 | 97.53% | 6.8154 |
-| llama.cpp CPU，Q4_0 | 0.00320 | 0.00143 | 0.0286 | 0.382 | 97.19% | — |
+| 模式 | 运行方式 | KLD 均值 ± se | 中位 | p99 | 最大 | Top-1 一致率 | PPL(Q) |
+|---|---|---|---|---|---|---|---|
+| 精确 | **llama.cpp 进程内** | **0.002997 ± 0.000132** | 0.001246 | 0.027544 | 0.3176 | **97.606%** | **6.8096** |
+| 精确 | FlagMega 独立运行 | 0.00300 | 0.00125 | 0.0275 | 0.318 | 97.61% | 6.8096 |
+| 放宽（本轮 kernel） | **llama.cpp 进程内** | **0.002997 ± 0.000094** | 0.001358 | 0.027563 | 0.1354 | **97.411%** | **6.8383** |
+| 放宽（本轮 kernel） | FlagMega 独立运行 | 0.00300 | 0.00136 | 0.0276 | 0.135 | 97.41% | 6.8383 |
+| 放宽（上一版 kernel） | FlagMega 独立运行 | 0.00328 | 0.00129 | 0.0264 | 0.996 | 97.53% | 6.8154 |
+| llama.cpp CPU，Q4_0 | llama.cpp 自带 | 0.003197 ± 0.000156 | 0.001428 | 0.028595 | 0.3821 | 97.191% | — |
 
-- 精确模式比 llama.cpp CPU 更接近 F32 参考：KLD 低 6%，Top-1 高 0.4 个百分点。
-- 本轮的放宽 kernel：KLD 均值降到和精确模式相同，最大值从 0.996 降到 0.135。代价是 Top-1 低 0.2 个百分点，PPL 高 0.4%。
-- 在 llama.cpp 进程内用 llama-perplexity 做同样的测量**还没完成**：两次运行都只跑完 1 段就被系统 OOM 杀掉（§10）。
-  - 第 1 段的耗时：放宽模式 78.6 秒，精确模式 167.6 秒。
-  - all-logits 路径本身能运行。
+F32 参考自身的 PPL：llama-perplexity 报告 6.8010，`kld_fm.py` 算出 6.8136。两者读的是同一个参考文件。`kld_fm.py` 用文件里按 16 位量化存储的 log-prob 计算参考 PPL，llama-perplexity 的 6.8010 与它差 0.2%，具体原因还没核实。这个差别只影响参考 PPL 这一个数，KLD、Top-1 和 PPL(Q) 两边一致。
+
+- **llama.cpp 进程内与 FlagMega 独立运行一致**：两种模式下 KLD 各项统计、Top-1 和 PPL(Q) 在独立运行的有效位数内完全相同。接入 llama.cpp 没有引入数值差异。
+- **比 llama.cpp 自带 CPU 实现更接近 F32 参考**：KLD 低 6%，Top-1 精确模式高 0.4 个百分点，放宽模式高 0.2 个百分点。
+- **放宽模式的代价**：Top-1 比精确模式低 0.2 个百分点，PPL 高 0.4%；KLD 均值相同，最大值更小（0.135 对 0.318）。本轮 kernel 把放宽模式的 KLD 最大值从 0.996 降到 0.135。
+- **速度**（llama.cpp 进程内，每段 4096 token）：放宽模式 76.1 秒，精确模式 164.0 秒。
+
+**内存**：这项测试是本方案内存最紧的场景。驻留内存峰值 23.7 GB，系统可用内存最低剩 0.57 GB。其中：
+- rdata 池 18.56 GB；
+- llama.cpp 为后半段 2048 行保留的 logits 约 2.0 GB；
+- `result_output` 约 0.5 GB；
+- KLD 参考数据每段 1.0 GB。
+
+第一次测试时 OOM，根因见 §9 第 12 项。
 
 ## 7. llama.cpp 设置与拒绝情况
 
@@ -224,7 +249,7 @@ FlagMega 独立运行内部的自洽检查如下（2048 token，prefill 与 deco
 - V3：对 F32 参考的 KLD；
 - V4：交替性能测试。
 
-脚本是 `scripts/arm_cpu/verify_board.sh`。另外在 llama.cpp 进程内做了端到端对比（§3.2）。一共找到 11 个问题：
+脚本是 `scripts/arm_cpu/verify_board.sh`。另外在 llama.cpp 进程内做了端到端对比（§3.2）。一共找到 12 个问题：
 
 | # | 在哪 | 根因 | 修复 |
 |---|---|---|---|
@@ -239,10 +264,11 @@ FlagMega 独立运行内部的自洽检查如下（2048 token，prefill 与 deco
 | 9 | provider | llama.cpp 的 `MAP_POPULATE` 把 rdata 池挤进 swap、拆散了大页，prefill 慢 20% | 加载完成后再填池子，加载期间改为和镜像文件比对；pp2048 59.0 → 75.7 |
 | 10 | provider | 输出行 id 张量在 llama.cpp 里叫 `out_ids`，按错误的名字查找导致取错了 logits 行 | 改用 `out_ids` |
 | 11 | provider | llama-bench 每项测试新建上下文，程序的参数指针没跟着更新，段错误 | 每次重新放置状态时刷新指针 |
+| 12 | provider | llama-perplexity 被 OOM 杀掉：provider 先把每个输出行的 logits 复制一份，最后才写进 `result_output`；2048 行就多占约 2 GB，和 18.56 GB 的池子加在一起超过了可用内存 | logits 从程序输出直接写进 `result_output`；ubatch 512。峰值 23.7 GB，测试完整跑完 |
 
 ## 10. 限制与待办
 
-- **llama-perplexity 的 OOM**：llama.cpp 要为整个上下文保留 logits（4096 × 248320 × 4 B ≈ 3.8 GiB），1024-token 的 ubatch 还要计算 buffer，再加上 18.56 GiB 的 rdata 池，30 GiB 的板子放不下。下一步用更小的 ubatch 重跑；如果还不行，需要减小 provider 的内存占用（例如不分配 llama.cpp 的计算 buffer）。
+- **内存余量**：llama-perplexity 测试时可用内存最低只剩 0.57 GB（§6）。可以再省的有：llama.cpp 为整张图分配的 501 MB 计算 buffer（本方案用不到）、各个 prefill 程序分开分配的输出 buffer。板子的 swap 是 zram，同样占物理内存，量化权重基本压缩不了，所以 swap 帮不上忙。
 - **llama-server 的 slot 保存/恢复还没测**。这会走到 `cache_r` 的布局转换，相关代码已写好但还没有被实际执行过。
 - **范围**：只支持一条序列；只有 Qwen3.5-35B-A3B Q4_0 一个模型；只在这块板子上验证过。
 - **prefill 优化**（§5）：
