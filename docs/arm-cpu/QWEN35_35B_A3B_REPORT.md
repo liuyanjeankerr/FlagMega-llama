@@ -1,5 +1,7 @@
 # Qwen3.5-35B-A3B Q4_0 在 ARM CPU 上：llama.cpp 主入口，FlagMega 做 prefill 和 decode
 
+> ARM CPU 上已实现以 llama.cpp 为主进程、由 FlagMega 执行 Qwen3.5-35B-A3B 的全流程，prefill 比 llama.cpp 原生快 32%–117%，decode 快 11%–15%，精度更接近 F32 参考。
+
 **板子**：Radxa Orion O6N。12 核（用 `taskset -c 0,1,6-11` 绑定 8 个 A720 大核），30 GiB 内存，内核 6.6.89，governor performance，模型从 NVMe 加载。
 
 **模型**：`Qwen3.5-35B-A3B-Q4_0.gguf`，19.40 GiB。共 40 层，其中 30 层 GDN、10 层全注意力；256 个专家取 top-8，另有一个 shared expert。
