@@ -93,25 +93,29 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         bfp_all[bfp_i] = &ftt_prepared[bfp_i];
     const auto bfp_pairs = ftt::quantized::relaxed_tokens<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}, 4>(
         bfp_all, {{ call.local_m_capacity }}, {{ call.k }}LL);
-{{ entry.static_loop("bfp_group", call.local_n_capacity // 4) }}
+{% set G = 8 if call.local_n_capacity % 8 == 0 else 4 %}
+    // v3 (8-row groups): each group's weight rows are decoded once per call, then applied to every token pair
+{{ entry.static_loop("bfp_group", call.local_n_capacity // G) }}
         const ftt::dim_t bfp_local_m = 0;
-        const unsigned char *bfp_rows[4];
-        bool bfp_active[4];
-        for (int bfp_r = 0; bfp_r < 4; ++bfp_r) {
-            const ftt::dim_t local_n_offsets = bfp_group * 4 + bfp_r;
+        const unsigned char *bfp_rows[{{ G }}];
+        bool bfp_active[{{ G }}];
+        for (int bfp_r = 0; bfp_r < {{ G }}; ++bfp_r) {
+            const ftt::dim_t local_n_offsets = bfp_group * {{ G }} + bfp_r;
             bfp_active[bfp_r] = {{ call.n_mask | cppexpr }};
             bfp_rows[bfp_r] = reinterpret_cast<const unsigned char *>(ftt_weight) + ({{ call.weight_row_offset | cppexpr }});
         }
         const ftt::dim_t bfp_stride = bfp_rows[1] - bfp_rows[0];
-        const bool bfp_uniform = bfp_active[0] && bfp_active[1] && bfp_active[2] && bfp_active[3]
-            && bfp_rows[2] - bfp_rows[1] == bfp_stride && bfp_rows[3] - bfp_rows[2] == bfp_stride;
+        bool bfp_uniform = true;
+        for (int bfp_r = 0; bfp_r < {{ G }}; ++bfp_r)
+            bfp_uniform = bfp_uniform && bfp_active[bfp_r]
+                && (bfp_r == 0 || bfp_rows[bfp_r] - bfp_rows[bfp_r - 1] == bfp_stride);
         ftt::quantized::prefetch_bytes(bfp_rows[0] + 4096LL);
-        float bfp_out[4 * {{ call.local_m_capacity }}];
+        float bfp_out[{{ G }} * {{ call.local_m_capacity }}];
         if (bfp_uniform) {
-            ftt::quantized::relaxed_rows4<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+            ftt::quantized::relaxed_rows{{ G }}<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
                 bfp_pairs, bfp_all, bfp_rows[0], bfp_stride, {{ call.k }}LL, bfp_out, {{ call.local_m_capacity }});
         } else {
-            for (int bfp_r = 0; bfp_r < 4; ++bfp_r) {
+            for (int bfp_r = 0; bfp_r < {{ G }}; ++bfp_r) {
                 if (!bfp_active[bfp_r]) continue;
                 for (ftt::dim_t bfp_m0 = 0; bfp_m0 < {{ call.local_m_capacity }}LL; bfp_m0 += 8) {
                     const int bfp_nt = static_cast<int>(std::min<ftt::dim_t>(8, {{ call.local_m_capacity }}LL - bfp_m0));
@@ -123,9 +127,9 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                 }
             }
         }
-        for (int bfp_r = 0; bfp_r < 4; ++bfp_r) {
+        for (int bfp_r = 0; bfp_r < {{ G }}; ++bfp_r) {
             if (!bfp_active[bfp_r]) continue;
-            const ftt::dim_t local_n_offsets = bfp_group * 4 + bfp_r;
+            const ftt::dim_t local_n_offsets = bfp_group * {{ G }} + bfp_r;
             for (ftt::dim_t bfp_i = 0; bfp_i < {{ call.local_m_capacity }}LL; ++bfp_i) {
                 const ftt::dim_t bfp_local_m = bfp_i;
                 ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, bfp_out[bfp_r * {{ call.local_m_capacity }} + bfp_i]);

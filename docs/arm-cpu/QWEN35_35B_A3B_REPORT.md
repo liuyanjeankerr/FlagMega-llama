@@ -171,6 +171,8 @@ runtime：rdata 用只读 mmap 加分块 SHA-256 校验，或者拷贝到匿名�
          prepare / run_into → logits、paged KV 和 GDN 状态
 ```
 
+**入口**：报告里的数字都来自 FlagMega 独立运行。主进程是 Python 脚本（`prefill_probe.py`、`ctx_bench.py`、`kld_fm.py`、`q4real.py`），通过 FlagMega runtime 加载 artifact 的 DSO，直接调用 prepare / run_into；prefill 和 decode 都由 FlagMega 完成。llama.cpp 只在两处出现：一是作为对照基线（llama-bench），二是用来生成 F32 精度参考（llama-perplexity）。FlagMega 作为 llama.cpp 后端接入的那条路（ggml-flagos 的 CPU provider，以及原 arm 线的 `llama_bridge/`、`serving/llama_prefill.py`）这次没有迁移到 FlagMega-llama，也不在本报告的测量范围内。
+
 decode 和 prefill-128 是两个独立的 artifact，各自带一份 rdata。两者的 KV 和 GDN 状态布局相同，状态可以在两者之间直接搬。一个 artifact 渲染 16 个 kernel 模板：MoE、GDN 的 conv 与 recurrent、paged attention 的 partial 与 gated combine、量化 GEMV、norm、RoPE、KV 写入、embedding、argmax 等。
 
 ### 8.2 执行模型：cpu-worker/v1

@@ -73,6 +73,16 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     static ftt::dim_t ftt_g_assign[{{ N }} * {{ call.top_k }}];
     static ftt::dim_t ftt_g_active[{{ call.experts }}];
     static ftt::dim_t ftt_g_n_active;
+    // relaxed: each active expert's token pair set, built once (by one worker) and read by every worker. An expert
+    // with n assignments holds ceil(n / 2) pairs; all of them fit (N * top_k + experts) / 2.
+    constexpr ftt::dim_t ftt_g_pair_cap = ({{ N }}LL * {{ call.top_k }}LL + {{ call.experts }}LL) / 2 + 1;
+    static ftt::dim_t ftt_g_pair_begin[{{ call.experts }} + 1];
+    static signed char ftt_g_c_codes[ftt_g_pair_cap * {{ call.hidden }}LL * 2];
+    static float ftt_g_c_scales[ftt_g_pair_cap * ({{ call.hidden }}LL / 8)];
+    static ftt::quantized::detail_relaxed_pairs ftt_g_c_sets[{{ call.experts }}];
+    static signed char ftt_g_d_codes[ftt_g_pair_cap * {{ call.intermediate }}LL * 2];
+    static float ftt_g_d_scales[ftt_g_pair_cap * ({{ call.intermediate }}LL / 8)];
+    static ftt::quantized::detail_relaxed_pairs ftt_g_d_sets[{{ call.experts }}];
 {% if call.shared | default(false) %}
     const auto *const ftt_gshared_gate = reinterpret_cast<const unsigned char *>({{ call.shared_gate_weight | cppexpr }});
     const auto *const ftt_gshared_up = reinterpret_cast<const unsigned char *>({{ call.shared_up_weight | cppexpr }});
@@ -102,14 +112,17 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     static ftt_g_counter_t ftt_g_next_d;
 
     // phase wall time on worker 0 (FTT_CPU_SITE_PROFILE), registered like the decode form's series
-    static const char *const ftt_gphase_names[] = {"A_router", "B_topk", "lists", "C_gate_up", "D_down", "merge"};
-    static double ftt_gphase_seconds[6] = {};
+    // C_/D_busy_max and _avg: the slowest and the mean worker's time inside the unit loop (its sets, its units)
+    static const char *const ftt_gphase_names[] = {"A_router", "B_topk", "lists", "C_gate_up", "D_down", "merge",
+                                                   "C_busy_max", "C_busy_avg", "D_busy_max", "D_busy_avg"};
+    static double ftt_gphase_seconds[10] = {};
+    static double ftt_gbusy[64][2];
     static const bool ftt_gphase_registered = [] {
         static ftt::phase_profile::Series ftt_gphase_series;
         ftt_gphase_series.symbol = "{{ call.symbol }}_grouped";
         ftt_gphase_series.phase_names = ftt_gphase_names;
         ftt_gphase_series.seconds = ftt_gphase_seconds;
-        ftt_gphase_series.phase_count = 6;
+        ftt_gphase_series.phase_count = 10;
         ftt::phase_profile::register_series(&ftt_gphase_series);
         return true;
     }();
@@ -121,6 +134,24 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         const auto now = std::chrono::steady_clock::now();
         ftt_gphase_seconds[index] += std::chrono::duration<double>(now - ftt_gphase_last).count();
         ftt_gphase_last = now;
+        if (index == 3 || index == 4) {  // after the phase barrier every worker's busy time is published
+            const int slot = index - 3;
+            double worst = 0.0, total = 0.0;
+            for (ftt::dim_t ftt_w = 0; ftt_w < ftt_threads; ++ftt_w) {
+                worst = ftt_gbusy[ftt_w][slot] > worst ? ftt_gbusy[ftt_w][slot] : worst;
+                total += ftt_gbusy[ftt_w][slot];
+            }
+            ftt_gphase_seconds[6 + 2 * slot] += worst;
+            ftt_gphase_seconds[7 + 2 * slot] += total / static_cast<double>(ftt_threads);
+        }
+    };
+    const bool ftt_gbusy_on = ftt::phase_profile::enabled();
+    auto ftt_gbusy_start = std::chrono::steady_clock::now();
+    auto ftt_gbusy_mark = [&](int slot, bool start) {
+        if (!ftt_gbusy_on) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (start) ftt_gbusy_start = now;
+        else ftt_gbusy[ftt_thread][slot] = std::chrono::duration<double>(now - ftt_gbusy_start).count();
     };
     // A: router logits, every token against each 4-row group of the router (as the decode form, row by row)
 {{ entry.static_loop("local_router_group", call.router_groups) }}
@@ -214,6 +245,9 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                 const ftt::dim_t ftt_e = ftt_g_slots[ftt_t][ftt_s];
                 ftt_g_assign[ftt_g_begin[ftt_e] + ftt_g_count[ftt_e]++] = ftt_t * {{ call.top_k }}LL + ftt_s;
             }
+        ftt_g_pair_begin[0] = 0;
+        for (ftt::dim_t ftt_e = 0; ftt_e < {{ call.experts }}LL; ++ftt_e)
+            ftt_g_pair_begin[ftt_e + 1] = ftt_g_pair_begin[ftt_e] + (ftt_g_begin[ftt_e + 1] - ftt_g_begin[ftt_e] + 1) / 2;
         ftt_g_next_c.value.store(0, std::memory_order_relaxed);
         ftt_g_next_d.value.store(0, std::memory_order_relaxed);
     }
@@ -235,6 +269,22 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             ftt_sprep[ftt_t] = ftt::quantized::prepare_slot<ftt::quantized::encoding::{{ call.shared_weight_encoding.lower() }}, 1>(
                 ftt_gsource + ftt_t * {{ call.hidden }}LL, {{ call.hidden }}LL, ftt_t, {{ N }}LL);
 {% endif %}
+        // relaxed: the active experts' pair sets, experts strided over the workers (each from its own prepared tokens)
+        ftt_gbusy_mark(0, true);
+        const bool ftt_relaxed_unit = ftt::quantized::prefill_relaxed();
+        if (ftt_relaxed_unit) {
+            for (ftt::dim_t ftt_i = ftt_thread; ftt_i < ftt_g_n_active; ftt_i += ftt_threads) {
+                const ftt::dim_t ftt_e = ftt_g_active[ftt_i];
+                const int ftt_nt = static_cast<int>(ftt_g_begin[ftt_e + 1] - ftt_g_begin[ftt_e]);
+                const ftt_prep_t *ftt_tok[{{ N }}];
+                for (int ftt_j = 0; ftt_j < ftt_nt; ++ftt_j)
+                    ftt_tok[ftt_j] = &ftt_prep[ftt_g_assign[ftt_g_begin[ftt_e] + ftt_j] / {{ call.top_k }}LL];
+                ftt_g_c_sets[ftt_e] = ftt::quantized::relaxed_tokens_into<ftt::quantized::encoding::{{ ENC }}>(
+                    ftt_tok, ftt_nt, {{ call.hidden }}LL, ftt_g_c_codes + ftt_g_pair_begin[ftt_e] * {{ call.hidden }}LL * 2,
+                    ftt_g_c_scales + ftt_g_pair_begin[ftt_e] * ({{ call.hidden }}LL / 8));
+            }
+        }
+{{ entry.team_barrier() }}
         const ftt::dim_t ftt_per_expert = {{ call.intermediate }}LL / ftt_g_chunk_c;
         const ftt::dim_t ftt_routed_units = ftt_g_n_active * ftt_per_expert;
         const ftt::dim_t ftt_units = ftt_routed_units
@@ -252,24 +302,33 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                 const ftt_prep_t *ftt_unit_tok[{{ N }}];
                 for (int ftt_j = 0; ftt_j < ftt_unit_nt; ++ftt_j)
                     ftt_unit_tok[ftt_j] = &ftt_prep[ftt_g_assign[ftt_g_begin[ftt_e] + ftt_j] / {{ call.top_k }}LL];
-                const bool ftt_relaxed_unit = ftt::quantized::prefill_relaxed();
-                const auto ftt_unit_pairs = ftt_relaxed_unit
-                    ? ftt::quantized::relaxed_tokens<ftt::quantized::encoding::{{ ENC }}, 5>(ftt_unit_tok, ftt_unit_nt, {{ call.hidden }}LL)
-                    : ftt::quantized::detail_relaxed_pairs{};
+                const auto ftt_unit_pairs = ftt_relaxed_unit ? ftt_g_c_sets[ftt_e]
+                                                             : ftt::quantized::detail_relaxed_pairs{{ '{{}, ftt_unit_nt}' }};
+                // relaxed: 8-row groups (weights decoded once per group) when the chunk allows it
+                const ftt::dim_t ftt_c_step = ftt_relaxed_unit && ftt_g_chunk_c % 8 == 0 ? 8 : 4;
                 FTT_NO_UNROLL
-                for (ftt::dim_t ftt_r = ftt_first; ftt_r < ftt_first + ftt_g_chunk_c; ftt_r += 4) {
+                for (ftt::dim_t ftt_r = ftt_first; ftt_r < ftt_first + ftt_g_chunk_c; ftt_r += ftt_c_step) {
                     ftt::quantized::prefetch_bytes(ftt_g_gate_row(ftt_e, ftt_r) + 4096LL);
                     ftt::quantized::prefetch_bytes(ftt_g_up_row(ftt_e, ftt_r) + 4096LL);
                     if (ftt_relaxed_unit) {
-                        float ftt_gates[4 * {{ N }}];
-                        float ftt_ups[4 * {{ N }}];
-                        ftt::quantized::relaxed_rows4<ftt::quantized::encoding::{{ ENC }}>(
-                            ftt_unit_pairs, ftt_unit_tok, ftt_g_gate_row(ftt_e, ftt_r), ftt_g_gateup_stride,
-                            {{ call.hidden }}LL, ftt_gates, ftt_unit_nt);
-                        ftt::quantized::relaxed_rows4<ftt::quantized::encoding::{{ ENC }}>(
-                            ftt_unit_pairs, ftt_unit_tok, ftt_g_up_row(ftt_e, ftt_r), ftt_g_gateup_stride,
-                            {{ call.hidden }}LL, ftt_ups, ftt_unit_nt);
-                        for (int ftt_i = 0; ftt_i < 4; ++ftt_i)
+                        float ftt_gates[8 * {{ N }}];
+                        float ftt_ups[8 * {{ N }}];
+                        if (ftt_c_step == 8) {
+                            ftt::quantized::relaxed_rows8<ftt::quantized::encoding::{{ ENC }}>(
+                                ftt_unit_pairs, ftt_unit_tok, ftt_g_gate_row(ftt_e, ftt_r), ftt_g_gateup_stride,
+                                {{ call.hidden }}LL, ftt_gates, ftt_unit_nt);
+                            ftt::quantized::relaxed_rows8<ftt::quantized::encoding::{{ ENC }}>(
+                                ftt_unit_pairs, ftt_unit_tok, ftt_g_up_row(ftt_e, ftt_r), ftt_g_gateup_stride,
+                                {{ call.hidden }}LL, ftt_ups, ftt_unit_nt);
+                        } else {
+                            ftt::quantized::relaxed_rows4<ftt::quantized::encoding::{{ ENC }}>(
+                                ftt_unit_pairs, ftt_unit_tok, ftt_g_gate_row(ftt_e, ftt_r), ftt_g_gateup_stride,
+                                {{ call.hidden }}LL, ftt_gates, ftt_unit_nt);
+                            ftt::quantized::relaxed_rows4<ftt::quantized::encoding::{{ ENC }}>(
+                                ftt_unit_pairs, ftt_unit_tok, ftt_g_up_row(ftt_e, ftt_r), ftt_g_gateup_stride,
+                                {{ call.hidden }}LL, ftt_ups, ftt_unit_nt);
+                        }
+                        for (int ftt_i = 0; ftt_i < ftt_c_step; ++ftt_i)
                             for (int ftt_j = 0; ftt_j < ftt_unit_nt; ++ftt_j) {
                                 const ftt::dim_t ftt_ts = ftt_g_assign[ftt_g_begin[ftt_e] + ftt_j];
                                 ftt_g_activated[ftt_ts / {{ call.top_k }}LL][ftt_ts % {{ call.top_k }}LL][ftt_r + ftt_i] =
@@ -302,8 +361,9 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% if call.shared | default(false) %}
             else {
                 const ftt::dim_t ftt_first = (ftt_unit - ftt_routed_units) * ftt_g_chunk_c;
+                const ftt::dim_t ftt_s_step = ftt::quantized::prefill_relaxed() && ftt_g_chunk_c % 8 == 0 ? 8 : 4;
                 FTT_NO_UNROLL
-                for (ftt::dim_t ftt_base = ftt_first; ftt_base < ftt_first + ftt_g_chunk_c; ftt_base += 4) {
+                for (ftt::dim_t ftt_base = ftt_first; ftt_base < ftt_first + ftt_g_chunk_c; ftt_base += ftt_s_step) {
                     if (ftt::quantized::prefill_relaxed()) {
                         static thread_local const ftt_sprep_t *ftt_s_tok[{{ N }}];
                         static thread_local ftt::quantized::detail_relaxed_pairs ftt_s_pairs;
@@ -315,15 +375,24 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                                 ftt_s_tok, {{ N }}, {{ call.hidden }}LL);
                             ftt_s_built_for = static_cast<const void *>(&ftt_sprep[0]);
                         }
-                        float ftt_shared_gates[4 * {{ N }}];
-                        float ftt_shared_ups[4 * {{ N }}];
-                        ftt::quantized::relaxed_rows4<ftt::quantized::encoding::{{ call.shared_weight_encoding.lower() }}>(
-                            ftt_s_pairs, ftt_s_tok, ftt_gshared_gate + ftt_base * {{ call.shared_gate_row_bytes }}LL,
-                            {{ call.shared_gate_row_bytes }}LL, {{ call.hidden }}LL, ftt_shared_gates, {{ N }});
-                        ftt::quantized::relaxed_rows4<ftt::quantized::encoding::{{ call.shared_weight_encoding.lower() }}>(
-                            ftt_s_pairs, ftt_s_tok, ftt_gshared_up + ftt_base * {{ call.shared_gate_row_bytes }}LL,
-                            {{ call.shared_gate_row_bytes }}LL, {{ call.hidden }}LL, ftt_shared_ups, {{ N }});
-                        for (int ftt_i = 0; ftt_i < 4; ++ftt_i)
+                        static thread_local float ftt_shared_gates[8 * {{ N }}];
+                        static thread_local float ftt_shared_ups[8 * {{ N }}];
+                        if (ftt_s_step == 8) {
+                            ftt::quantized::relaxed_rows8<ftt::quantized::encoding::{{ call.shared_weight_encoding.lower() }}>(
+                                ftt_s_pairs, ftt_s_tok, ftt_gshared_gate + ftt_base * {{ call.shared_gate_row_bytes }}LL,
+                                {{ call.shared_gate_row_bytes }}LL, {{ call.hidden }}LL, ftt_shared_gates, {{ N }});
+                            ftt::quantized::relaxed_rows8<ftt::quantized::encoding::{{ call.shared_weight_encoding.lower() }}>(
+                                ftt_s_pairs, ftt_s_tok, ftt_gshared_up + ftt_base * {{ call.shared_gate_row_bytes }}LL,
+                                {{ call.shared_gate_row_bytes }}LL, {{ call.hidden }}LL, ftt_shared_ups, {{ N }});
+                        } else {
+                            ftt::quantized::relaxed_rows4<ftt::quantized::encoding::{{ call.shared_weight_encoding.lower() }}>(
+                                ftt_s_pairs, ftt_s_tok, ftt_gshared_gate + ftt_base * {{ call.shared_gate_row_bytes }}LL,
+                                {{ call.shared_gate_row_bytes }}LL, {{ call.hidden }}LL, ftt_shared_gates, {{ N }});
+                            ftt::quantized::relaxed_rows4<ftt::quantized::encoding::{{ call.shared_weight_encoding.lower() }}>(
+                                ftt_s_pairs, ftt_s_tok, ftt_gshared_up + ftt_base * {{ call.shared_gate_row_bytes }}LL,
+                                {{ call.shared_gate_row_bytes }}LL, {{ call.hidden }}LL, ftt_shared_ups, {{ N }});
+                        }
+                        for (int ftt_i = 0; ftt_i < ftt_s_step; ++ftt_i)
                             for (int ftt_j = 0; ftt_j < {{ N }}; ++ftt_j) {
                                 const float ftt_shared_glu = ftt::to_float(ftt::to_bfloat16(
                                     ftt::silu(ftt_shared_gates[ftt_i * {{ N }} + ftt_j]) * ftt_shared_ups[ftt_i * {{ N }} + ftt_j]));
@@ -358,6 +427,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             }
 {% endif %}
         }
+        ftt_gbusy_mark(0, false);
     }
 {{ entry.team_barrier() }}
     ftt_gphase(3);
@@ -378,6 +448,27 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         bool ftt_sdprep_ready = false;
         bool ftt_sd_pairs_ready = false;
 {% endif %}
+        ftt_gbusy_mark(1, true);
+        const bool ftt_relaxed_dunit = ftt::quantized::prefill_relaxed();
+        if (ftt_relaxed_dunit) {
+            for (ftt::dim_t ftt_i = ftt_thread; ftt_i < ftt_g_n_active; ftt_i += ftt_threads) {
+                const ftt::dim_t ftt_e = ftt_g_active[ftt_i];
+                const int ftt_nt = static_cast<int>(ftt_g_begin[ftt_e + 1] - ftt_g_begin[ftt_e]);
+                const ftt_dprep_t *ftt_tok[{{ N }}];
+                for (int ftt_j = 0; ftt_j < ftt_nt; ++ftt_j) {
+                    const ftt::dim_t ftt_ts = ftt_g_assign[ftt_g_begin[ftt_e] + ftt_j];
+                    ftt_dprep[ftt_ts] = ftt::quantized::prepare_slot<ftt::quantized::encoding::{{ DENC }}, 2>(
+                        ftt_g_activated[ftt_ts / {{ call.top_k }}LL][ftt_ts % {{ call.top_k }}LL],
+                        {{ call.intermediate }}LL, ftt_ts, {{ N }}LL * {{ call.top_k }}LL);
+                    ftt_tok[ftt_j] = &ftt_dprep[ftt_ts];
+                }
+                ftt_g_d_sets[ftt_e] = ftt::quantized::relaxed_tokens_into<ftt::quantized::encoding::{{ DENC }}>(
+                    ftt_tok, ftt_nt, {{ call.intermediate }}LL,
+                    ftt_g_d_codes + ftt_g_pair_begin[ftt_e] * {{ call.intermediate }}LL * 2,
+                    ftt_g_d_scales + ftt_g_pair_begin[ftt_e] * ({{ call.intermediate }}LL / 8));
+            }
+        }
+{{ entry.team_barrier() }}
         const ftt::dim_t ftt_per_expert = {{ call.hidden }}LL / ftt_g_chunk_d;
         const ftt::dim_t ftt_routed_units = ftt_g_n_active * ftt_per_expert;
         const ftt::dim_t ftt_units = ftt_routed_units
@@ -390,7 +481,8 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             const ftt::dim_t ftt_first = (ftt_unit % ftt_per_expert) * ftt_g_chunk_d;
             if (ftt_unit < ftt_routed_units) {
                 const ftt::dim_t ftt_e = ftt_g_active[ftt_unit / ftt_per_expert];
-                for (ftt::dim_t ftt_a = ftt_g_begin[ftt_e]; ftt_a < ftt_g_begin[ftt_e + 1]; ++ftt_a) {
+                const bool ftt_dset = ftt_relaxed_dunit && ftt_g_d_sets[ftt_e].pairs.codes != nullptr;
+                for (ftt::dim_t ftt_a = ftt_g_begin[ftt_e]; ftt_a < ftt_g_begin[ftt_e + 1] && !ftt_dset; ++ftt_a) {
                     const ftt::dim_t ftt_ts = ftt_g_assign[ftt_a];
                     if (!ftt_dprep_ready[ftt_ts]) {
                         ftt_dprep[ftt_ts] = ftt::quantized::prepare_slot<ftt::quantized::encoding::{{ DENC }}, 2>(
@@ -403,19 +495,25 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                 const ftt_dprep_t *ftt_dunit_tok[{{ N }} * {{ call.top_k }}];
                 for (int ftt_j = 0; ftt_j < ftt_dunit_nt; ++ftt_j)
                     ftt_dunit_tok[ftt_j] = &ftt_dprep[ftt_g_assign[ftt_g_begin[ftt_e] + ftt_j]];
-                const bool ftt_relaxed_dunit = ftt::quantized::prefill_relaxed();
-                const auto ftt_dunit_pairs = ftt_relaxed_dunit
-                    ? ftt::quantized::relaxed_tokens<ftt::quantized::encoding::{{ DENC }}, 7>(ftt_dunit_tok, ftt_dunit_nt, {{ call.intermediate }}LL)
-                    : ftt::quantized::detail_relaxed_pairs{};
+                const auto ftt_dunit_pairs = ftt_dset ? ftt_g_d_sets[ftt_e]
+                                                      : ftt::quantized::relaxed_tokens<ftt::quantized::encoding::{{ DENC }}, 7>(
+                                                            ftt_dunit_tok, ftt_dunit_nt, {{ call.intermediate }}LL);
+                const ftt::dim_t ftt_d_step = ftt_relaxed_dunit && ftt_g_chunk_d % 8 == 0 ? 8 : 4;
                 FTT_NO_UNROLL
-                for (ftt::dim_t ftt_h = ftt_first; ftt_h < ftt_first + ftt_g_chunk_d; ftt_h += 4) {
+                for (ftt::dim_t ftt_h = ftt_first; ftt_h < ftt_first + ftt_g_chunk_d; ftt_h += ftt_d_step) {
                     ftt::quantized::prefetch_bytes(ftt_g_down_row(ftt_e, ftt_h) + 4096LL);
                     if (ftt_relaxed_dunit) {
-                        float ftt_downs[4 * {{ N }} * {{ call.top_k }}];
-                        ftt::quantized::relaxed_rows4<ftt::quantized::encoding::{{ DENC }}>(
-                            ftt_dunit_pairs, ftt_dunit_tok, ftt_g_down_row(ftt_e, ftt_h), {{ call.down_row_bytes }}LL,
-                            {{ call.intermediate }}LL, ftt_downs, ftt_dunit_nt);
-                        for (int ftt_i = 0; ftt_i < 4; ++ftt_i)
+                        // the expert's (token, slot) rows; at most N of them can route to one expert
+                        static thread_local float ftt_downs[8 * {{ N }}];
+                        if (ftt_d_step == 8)
+                            ftt::quantized::relaxed_rows8<ftt::quantized::encoding::{{ DENC }}>(
+                                ftt_dunit_pairs, ftt_dunit_tok, ftt_g_down_row(ftt_e, ftt_h), {{ call.down_row_bytes }}LL,
+                                {{ call.intermediate }}LL, ftt_downs, ftt_dunit_nt);
+                        else
+                            ftt::quantized::relaxed_rows4<ftt::quantized::encoding::{{ DENC }}>(
+                                ftt_dunit_pairs, ftt_dunit_tok, ftt_g_down_row(ftt_e, ftt_h), {{ call.down_row_bytes }}LL,
+                                {{ call.intermediate }}LL, ftt_downs, ftt_dunit_nt);
+                        for (int ftt_i = 0; ftt_i < ftt_d_step; ++ftt_i)
                             for (int ftt_j = 0; ftt_j < ftt_dunit_nt; ++ftt_j) {
                                 const ftt::dim_t ftt_ts = ftt_g_assign[ftt_g_begin[ftt_e] + ftt_j];
                                 const ftt::dim_t ftt_t = ftt_ts / {{ call.top_k }}LL;
@@ -452,8 +550,9 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                             ftt_g_shared_activated[ftt_t], {{ call.shared_intermediate }}LL, ftt_t, {{ N }}LL);
                     ftt_sdprep_ready = true;
                 }
+                const ftt::dim_t ftt_sd_step = ftt::quantized::prefill_relaxed() && ftt_g_chunk_d % 8 == 0 ? 8 : 4;
                 FTT_NO_UNROLL
-                for (ftt::dim_t ftt_h = ftt_first; ftt_h < ftt_first + ftt_g_chunk_d; ftt_h += 4) {
+                for (ftt::dim_t ftt_h = ftt_first; ftt_h < ftt_first + ftt_g_chunk_d; ftt_h += ftt_sd_step) {
                     ftt::quantized::prefetch_bytes(ftt_gshared_down + ftt_h * {{ call.shared_down_row_bytes }}LL + 4096LL);
                     if (ftt::quantized::prefill_relaxed()) {
                         static thread_local const ftt_sdprep_t *ftt_sd_tok[{{ N }}];
@@ -465,11 +564,16 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                                 ftt_sd_tok, {{ N }}, {{ call.shared_intermediate }}LL);
                             ftt_sd_pairs_ready = true;
                         }
-                        float ftt_shared_downs[4 * {{ N }}];
-                        ftt::quantized::relaxed_rows4<ftt::quantized::encoding::{{ call.shared_down_weight_encoding.lower() }}>(
-                            ftt_sd_pairs, ftt_sd_tok, ftt_gshared_down + ftt_h * {{ call.shared_down_row_bytes }}LL,
-                            {{ call.shared_down_row_bytes }}LL, {{ call.shared_intermediate }}LL, ftt_shared_downs, {{ N }});
-                        for (int ftt_i = 0; ftt_i < 4; ++ftt_i)
+                        static thread_local float ftt_shared_downs[8 * {{ N }}];
+                        if (ftt_sd_step == 8)
+                            ftt::quantized::relaxed_rows8<ftt::quantized::encoding::{{ call.shared_down_weight_encoding.lower() }}>(
+                                ftt_sd_pairs, ftt_sd_tok, ftt_gshared_down + ftt_h * {{ call.shared_down_row_bytes }}LL,
+                                {{ call.shared_down_row_bytes }}LL, {{ call.shared_intermediate }}LL, ftt_shared_downs, {{ N }});
+                        else
+                            ftt::quantized::relaxed_rows4<ftt::quantized::encoding::{{ call.shared_down_weight_encoding.lower() }}>(
+                                ftt_sd_pairs, ftt_sd_tok, ftt_gshared_down + ftt_h * {{ call.shared_down_row_bytes }}LL,
+                                {{ call.shared_down_row_bytes }}LL, {{ call.shared_intermediate }}LL, ftt_shared_downs, {{ N }});
+                        for (int ftt_i = 0; ftt_i < ftt_sd_step; ++ftt_i)
                             for (int ftt_j = 0; ftt_j < {{ N }}; ++ftt_j)
                                 ftt_g_shared_out[ftt_j][ftt_h + ftt_i] = ftt::to_float(ftt::to_bfloat16(ftt_shared_downs[ftt_i * {{ N }} + ftt_j]));
                         continue;
@@ -492,6 +596,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             }
 {% endif %}
         }
+        ftt_gbusy_mark(1, false);
     }
 {{ entry.team_barrier() }}
     ftt_gphase(4);
