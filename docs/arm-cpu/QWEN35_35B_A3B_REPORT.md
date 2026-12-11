@@ -120,6 +120,16 @@ taskset -c 0,1,6-11 build/bin/llama-completion -m Qwen3.5-35B-A3B-Q4_0.gguf \
 | 313 token 的 wikitext prompt，greedy 生成 64 token，精确模式 | 两者逐 token 相同。prefill 规划为 2×128 + 32 + 3×8 + 1 个 decode 步 |
 | `"The capital of France is"`，greedy 24 token | 两者相同：" Paris.\nThe capital of France is Paris. …" |
 | llama-bench 每项测试新建上下文 | 状态 buffer 重新分配后，程序的参数指针跟着更新，连续 4 项测试都正常 |
+| llama-server slot 保存/恢复，精确模式（`scripts/arm_cpu/slot_test.py`，`--cache-ram 0`） | 见下 |
+
+**slot 保存/恢复**的测试步骤如下，每步都是 greedy 生成：
+1. 用 217 token 的 prompt P 生成 32 token，得到 O1，然后保存 slot。保存了 248 个 token，文件 136.8 MB，其中含 1 个 62.8 MiB 的 context checkpoint，耗时 104 ms。
+2. 以 P+O1 继续生成 32 token，得到 O2。这一步只新算 1 个 token。
+3. 换一个无关的 prompt 生成，覆盖掉序列状态。
+4. 恢复 slot，耗时 39 ms，恢复了 248 个 token。再以 P+O1 生成，只新算 1 个 token，输出与 O2 **完全相同**。
+5. 清空 slot 后从头计算 P+O1，共 249 个 token，输出同样与 O2 相同。
+
+这条路径上，llama.cpp 把 `cache_k/v/r/s` 写进文件、再读回来，其中 `cache_r` 要在程序的 bf16 打包格式和 llama.cpp 的 f32 布局之间来回转换。测试说明恢复出来的状态就是程序可以直接继续计算的状态。
 
 FlagMega 独立运行内部的自洽检查如下（2048 token，prefill 与 decode 对比 logits、conv、recurrent 和 KV）：
 - 精确模式下四项都逐位相同。
@@ -269,7 +279,6 @@ F32 参考自身的 PPL：llama-perplexity 报告 6.8010，`kld_fm.py` 算出 6.
 ## 10. 限制与待办
 
 - **内存余量**：llama-perplexity 测试时可用内存最低只剩 0.57 GB（§6）。可以再省的有：llama.cpp 为整张图分配的 501 MB 计算 buffer（本方案用不到）、各个 prefill 程序分开分配的输出 buffer。板子的 swap 是 zram，同样占物理内存，量化权重基本压缩不了，所以 swap 帮不上忙。
-- **llama-server 的 slot 保存/恢复还没测**。这会走到 `cache_r` 的布局转换，相关代码已写好但还没有被实际执行过。
 - **范围**：只支持一条序列；只有 Qwen3.5-35B-A3B Q4_0 一个模型；只在这块板子上验证过。
 - **prefill 优化**（§5）：
   - MoE 的权重流量和解码开销；
@@ -335,7 +344,7 @@ build_ggml.py → share.map（GGUF 张量在 rdata 中的位置）+ ggml-cpu.man
 | share map | `src/flagmega/serving/shared_weights.py` |
 | runtime C API | `src/flagmega/runtime/native/`（`flagmega_rt.h`，`fmr_plan_prefill`，`fmr_kv_set_length`） |
 | CPU kernel 与模板 | `src/flagmega/codegen/cpp/ftt/include/ftt/`，`codegen/cpp/templates/kernels/*/platforms/cpu_worker/` |
-| 板上测试脚本 | `scripts/arm_cpu/`：`verify_board.sh`、`ctx_bench.py`、`kld_fm.py`、`prefill_probe.py`、`kernels/dense_bench.cpp` |
+| 板上测试脚本 | `scripts/arm_cpu/`：`verify_board.sh`、`ctx_bench.py`、`kld_fm.py`、`prefill_probe.py`、`slot_test.py`、`kernels/dense_bench.cpp` |
 | provider | ggml-flagos `ggml-flagos/providers/cpu-aarch64/core/flagos-cpu-aarch64.cpp` |
 
 更细的设计记录：1.7B dense 基线见 [`FLAGMEGA_ARM_CPU_IMPLEMENTATION.md`](FLAGMEGA_ARM_CPU_IMPLEMENTATION.md)；35B 的 MoE、GDN 和每一步 decode 优化见 [`FLAGMEGA_ARM_CPU_QWEN35_MOE.md`](FLAGMEGA_ARM_CPU_QWEN35_MOE.md)；验证方法和逐项数据见 [`FLAGMEGA_ARM_CPU_VERIFICATION.md`](FLAGMEGA_ARM_CPU_VERIFICATION.md)。
