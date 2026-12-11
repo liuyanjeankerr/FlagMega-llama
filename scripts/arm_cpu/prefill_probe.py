@@ -31,8 +31,10 @@ def import_phase(layer, phase, tokens):
     from flagmega.importer.model import apply_numerical_profile
     from flagmega.importer.qwen3_5_moe.gguf import Qwen35MoeGgufImporter
     extra = {"all_logits": True} if phase == "prefill" and os.environ.get("PROBE_ALL_LOGITS") == "1" else {}
-    # KV capacity: FLAGMEGA_NUM_BLOCKS pages of 256 tokens (default 16 = 4096 tokens).
+    # KV capacity: FLAGMEGA_NUM_BLOCKS pages of FLAGMEGA_BLOCK_SIZE tokens (default 16 x 256 = 4096 tokens).
+    # FLAGMEGA_NUM_BLOCKS=1 FLAGMEGA_BLOCK_SIZE=<context> is llama.cpp's KV layout (the ggml-flagos provider's).
     extra["num_blocks"] = int(os.environ.get("FLAGMEGA_NUM_BLOCKS", "16"))
+    extra["block_size"] = int(os.environ.get("FLAGMEGA_BLOCK_SIZE", "256"))
     importer = Qwen35MoeGgufImporter(GGUFCheckpoint(GGUF), layer=None if layer < 0 else layer, execution_phase=phase,
                                      num_tokens=tokens, **extra)
     return apply_numerical_profile(importer.import_module(), "nncase"), importer
@@ -284,6 +286,8 @@ def main():
     phases = (("decode", 1, "decode"), ("prefill", args.tokens, f"prefill{args.tokens}"))
     if os.environ.get("PROBE_ONLY_PREFILL") == "1":
         phases = phases[1:]
+    elif os.environ.get("PROBE_ONLY_DECODE") == "1":
+        phases = phases[:1]
     for phase, n, name in phases:
         print(f"== {name} (layer {args.layer})", flush=True)
         try:

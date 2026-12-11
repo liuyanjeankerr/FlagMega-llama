@@ -137,10 +137,16 @@ def curve(args):
 def greedy(args):
     root = Path(args.dir)
     N, S = args.tokens, args.steps
-    n_ctx, _, _, tokens, *_ = __import__("kld_fm").read_base(args.base)
-    prompt = [int(t) for t in tokens[0, :N]]
+    if args.ids:
+        # a prompt's token ids (e.g. llama.cpp's --verbose-prompt), decode steps only: the reference a llama.cpp run
+        # with the provider is compared with
+        prompt = [int(t) for t in Path(args.ids).read_text().replace(",", " ").split()]
+    else:
+        n_ctx, _, _, tokens, *_ = __import__("kld_fm").read_base(args.base)
+        prompt = [int(t) for t in tokens[0, :N]]
+    N = len(prompt)
     results = {}
-    for path in ("decode", "prefill"):
+    for path in (("decode",) if args.ids else ("decode", "prefill")):
         if path == "decode":
             rt, b = load(root / "decode")
             prepare_decode(rt, b, prompt[0])
@@ -169,8 +175,9 @@ def greedy(args):
         gc.collect()
     report = {"prompt_tokens": N, "steps": S, "relaxed": os.environ.get("FTT_PREFILL_RELAXED", "0"),
               "md5": {k: hashlib.md5(json.dumps(v).encode()).hexdigest()[:8] for k, v in results.items()},
-              "identical": results["decode"] == results["prefill"],
-              "first_difference": next((i for i, (a, c) in enumerate(zip(results["decode"], results["prefill"]))
+              "identical": results["decode"] == results.get("prefill", results["decode"]),
+              "first_difference": next((i for i, (a, c) in enumerate(zip(results["decode"],
+                                                                          results.get("prefill", results["decode"])))
                                         if a != c), None),
               "generated": results}
     print(json.dumps({k: v for k, v in report.items() if k != "generated"}, indent=1), flush=True)
@@ -188,6 +195,7 @@ def main():
     ap.add_argument("--warmup", type=int, default=4)
     ap.add_argument("--base", help="greedy: llama-perplexity base file whose first chunk gives the prompt")
     ap.add_argument("--steps", type=int, default=64)
+    ap.add_argument("--ids", help="greedy: a file of prompt token ids (decode steps only)")
     ap.add_argument("--out")
     args = ap.parse_args()
     (curve if args.mode == "curve" else greedy)(args)
