@@ -51,6 +51,10 @@ def checkpoint(tmp_path):
                                                                      1.5), ("ssm_conv1d.weight", (768, 4), 0.25),
                                ("ssm_a", (2, ), -2.0), ("ssm_dt.bias", (2, ), 0.1), ("ssm_norm.weight", (128, ), 0.5)):
         writer.add_tensor("blk.0." + name, np.full(shape, value, dtype=np.float32))
+    bf16_values = np.arange(32, dtype=np.float32).reshape(4, 8) / 8.0
+    bf16_bits = bf16_values.flatten().view(np.uint32)
+    bf16_bits = ((bf16_bits + 0x7FFF + ((bf16_bits >> 16) & 1)) >> 16).astype(np.uint16).reshape(4, 8)
+    writer.add_tensor("blk.0.bf16_probe.weight", bf16_bits, raw_dtype=gguf.GGMLQuantizationType.BF16)
     writer.write_header_to_file()
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
@@ -77,6 +81,16 @@ def test_gguf_preserves_packed_storage_and_scalar_semantics(checkpoint):
     assert torch.all(checkpoint.load_tensor("blk.0.ssm_a") == -2)
     assert torch.all(checkpoint.load_tensor("model.language_model.layers.0.input_layernorm.weight") == 0.25)
     assert torch.all(checkpoint.load_tensor("blk.0.attn_norm.weight") == 1.25)
+
+
+def test_gguf_bf16_scalar_load_decodes_byte_storage(checkpoint):
+    key = "blk.0.bf16_probe.weight"
+    assert checkpoint.tensor_info(key).shape == (4, 8)
+    loaded = checkpoint.load_tensor(key)
+    assert loaded.shape == (4, 8)
+    values = np.arange(32, dtype=np.float32).reshape(4, 8) / 8.0
+    expected = torch.from_numpy(values).to(torch.bfloat16).float()
+    torch.testing.assert_close(loaded.float(), expected, rtol=0, atol=0)
 
 
 def test_gguf_compile_copies_quantized_ranges_without_materializing(checkpoint, tmp_path):

@@ -167,9 +167,15 @@ def paged_attention_split_plan(placements, work: PagedAttentionWork):
         )
     candidates = _admissible_split_axes(placements, rank)
     if not candidates:
+        if all(
+            all(placement.is_physical_block_axis(axis) for placement in placements)
+            and {placement.hierarchy[axis] for placement in placements} == {1}
+            for axis in range(rank)
+        ):
+            return 0, 1
         raise ValueError(
             "PyNTT paged-attention decomposition requires a common physical "
-            "block hierarchy axis with extent greater than one."
+            "block hierarchy axis."
         )
     axis, extent = min(
         candidates, key=lambda candidate: _split_plan_order(
@@ -276,8 +282,8 @@ def decompose_paged_attention_rule(
 
     if split_hierarchy_axis < 0:
         raise ValueError("split_hierarchy_axis must be non-negative.")
-    if split_count <= 1:
-        raise ValueError("split_count must be greater than one.")
+    if split_count <= 0:
+        raise ValueError("split_count must be positive.")
     pattern = F.nn.is_paged_attention(
         wildcard("q"),
         wildcard("state"),

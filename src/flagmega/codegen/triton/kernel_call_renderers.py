@@ -79,6 +79,8 @@ from flagmega.ir.ops.math._block_scaled import (
     normalize_block_scaled_precision,
     normalize_glu_activation_quantization,
 )
+from flagmega.ir.ops.math._quantized import BLOCK_BYTES as GGUF_BLOCK_BYTES
+from flagmega.ir.ops.math._quantized import BLOCK_ELEMENTS as GGUF_BLOCK_ELEMENTS
 
 
 
@@ -135,6 +137,7 @@ def prepare_kernel_calls(
     function_name: str,
     readonly_device_views=None,
     owned_pool_origins=None,
+    platform=None,
 ) -> list[dict[str, object]]:
     """Lower bufferized PrimFunction calls to structured template operands."""
 
@@ -203,6 +206,8 @@ def prepare_kernel_calls(
                         device_views[argument["formal"]] = view
             if device_views:
                 encoder_raw = {**encoder_raw, "readonly_device_views": device_views}
+        if platform is not None:
+            encoder_raw = {**encoder_raw, "platform": platform}
         call.update(encoder(encoder_raw))
         _bind_explicit_task_recipe(call, raw)
         call["participation_active"] = (
@@ -751,7 +756,7 @@ def _embedding_call(raw) -> dict[str, object]:
     encoding = raw.get("semantic_attrs", {}).get("weight_encoding")
     if encoding is not None:
         declared = tuple(raw.get("semantic_attrs", {}).get("output_lanes", ()))
-        if (encoding not in {"IQ4_XS", "Q4_K", "Q8_0"} or weight["abi"].get("scalar_dtype") != "uint8"
+        if (encoding not in {"IQ4_XS", "Q4_K", "Q4_0", "Q4_1", "Q6_K", "Q8_0"} or weight["abi"].get("scalar_dtype") != "uint8"
                 or tuple(weight["abi"].get("scalar_lane_shape", ()))
                 or (result_abi.get("scalar_dtype") != "bfloat16" and not raw.get("semantic_attrs", {}).get("post_ops"))
                 or tuple(result_abi.get("scalar_lane_shape", ())) != declared
@@ -798,36 +803,52 @@ def _embedding_call(raw) -> dict[str, object]:
     hidden = _static_shape(weight_abi, "logical_shape")[1]
     block_bytes = 0
     if encoding is not None:
-        from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements
-
-        block_bytes = BLOCK_BYTES[encoding]
+        block_bytes = GGUF_BLOCK_BYTES[encoding]
         if hidden % block_bytes:
             raise CodegenError("Native GGUF embedding has an incomplete packed row.")
         if encoding == "Q8_0" and tuple(weight_abi["scalar_storage_strides"])[-1] != 1:
             raise CodegenError("Q8_0 embedding requires contiguous bytes within each row.")
-        hidden = hidden // block_bytes * block_elements(encoding)
+        hidden = hidden // block_bytes * GGUF_BLOCK_ELEMENTS[encoding]
+    row_bytes = 0 if encoding is None else hidden // GGUF_BLOCK_ELEMENTS[encoding] * block_bytes
     post = producer_post_program(raw, "value")
     local_capacity = local_shape[-1] * lanes
     tile = int(raw["parameters"]["elements_per_program"])
     if encoding == "Q8_0" and local_shape[0] == 1 and not post.get("fusion_post_lines"):
         # Decode the selected row in one pass for the usual decode widths.
         tile = max(tile, min(2048, 1 << (local_capacity - 1).bit_length()))
+    indices_offset_expr = _owner_local_operand_offset(indices["abi"], (global_token,))
+    row_active_expr = f"(embedding_row < ({emit_active_extent(result_abi, 0)}))"
+    native_row_offset_expr = (
+        emit_global_scalar_offset(weight_abi, ("token_id", "0")) if encoding is not None else None
+    )
+    prefetch_distance = 0
+    prefetch_indices_offset = prefetch_row_active = prefetch_row_offset = None
+    if (encoding is not None and local_shape[0] > 1 and native_row_offset_expr is not None
+            and "embedding_row" in indices_offset_expr and "embedding_row" in row_active_expr
+            and "token_id" in native_row_offset_expr):
+        # Software-prefetch a future gather row so the random PLE table lookup
+        # pipelines TLB/fault latency instead of stalling on each row in turn.
+        prefetch_distance = 8
+        prefetch_indices_offset = indices_offset_expr.replace("embedding_row", "(embedding_row + 8)")
+        prefetch_row_active = row_active_expr.replace("embedding_row", "pf_row")
+        prefetch_row_offset = native_row_offset_expr.replace("token_id", "pf_token_id")
     return {
         **post,
         "indices": _pointer(indices),
-        "indices_offset": _owner_local_operand_offset(indices["abi"], (global_token,)),
+        "indices_offset": indices_offset_expr,
         "rows": local_shape[0],
         "local_m": local_shape[0],
-        "row_active": f"(embedding_row < ({emit_active_extent(result_abi, 0)}))",
+        "row_active": row_active_expr,
         "weight": _pointer(weight),
         "result": _pointer(result),
         "local_capacity": local_capacity,
         "active": f"({emit_active_extent(result_abi, 1)}) * {lanes}",
         "weight_offset": weight_offset,
-        "native_weight_row_offset": (
-            emit_global_scalar_offset(weight_abi, ("token_id", "0"))
-            if encoding is not None else None
-        ),
+        "native_weight_row_offset": native_row_offset_expr,
+        "prefetch_distance": prefetch_distance,
+        "prefetch_indices_offset": prefetch_indices_offset,
+        "prefetch_row_active": prefetch_row_active,
+        "prefetch_row_offset": prefetch_row_offset,
         "global_feature": global_feature,
         "result_offset": emit_local_scalar_offset(
             result_abi, coordinates, lane_coordinate=lane_coordinate,
@@ -842,6 +863,8 @@ def _embedding_call(raw) -> dict[str, object]:
         encoding,
         "weight_block_bytes":
         block_bytes,
+        "weight_row_bytes":
+        row_bytes,
         "weight_hidden":
         hidden,
     }
@@ -1004,6 +1027,10 @@ def _require_complete_active_k_rows(weight_abi: Mapping[str, object], owner: str
                 f"weight; owner {coordinates} holds {k_extent} of {row_bytes} bytes.")
 
 
+def encoding_of(raw) -> str | None:
+    return raw.get("semantic_attrs", {}).get("weight_encoding")
+
+
 def _block_fp8_call(raw) -> dict[str, object]:
     value = _buffer(raw, "inputs", "value")
     weight = _buffer(raw, "inputs", "weight")
@@ -1028,6 +1055,12 @@ def _block_fp8_call(raw) -> dict[str, object]:
     local_names = _scoped_local_names(raw, _BLOCK_FP8_LOCALS)
     local_n = local_names["local_n_offsets"]
     local_m = prod(result_local[:-1], start=1)
+    # A native-GGUF multi-row call (a CPU prefill chunk) may carry any number of
+    # token rows; the cpu_worker template quantizes each row once and applies
+    # every weight row it reads to all of them, naming its row loop bfp_local_m.
+    native_rows = local_m != 1 and encoding_of(raw) is not None
+    if native_rows:
+        local_names = {**local_names, "linear_row": "bfp_local_m"}
     # The decode GEMV replays one owner-local row at a time: row r reads its own
     # activation row and walks K in the same order a single-row decode call
     # does. The SIMT template owns that row loop, so only it may accept M>1;
@@ -1038,7 +1071,7 @@ def _block_fp8_call(raw) -> dict[str, object]:
             f"TIR block-FP8 {raw.get('variant')!r} variant requires exactly one "
             f"owner-local row; got {local_m}."
         )
-    if local_m > _MAX_OWNER_LOCAL_ROWS:
+    if local_m > _MAX_OWNER_LOCAL_ROWS and not native_rows:
         raise CodegenError(
             "TIR block-FP8 supports at most "
             f"{_MAX_OWNER_LOCAL_ROWS} owner-local rows; got {local_m}."
@@ -1063,7 +1096,7 @@ def _block_fp8_call(raw) -> dict[str, object]:
         owner="TIR block-FP8",
     )
     encoding = raw.get("semantic_attrs", {}).get("weight_encoding")
-    if encoding not in (None, "IQ4_XS", "Q4_K", "Q8_0", "Q6_K"):
+    if encoding not in (None, "IQ4_XS", "Q4_K", "Q4_0", "Q4_1", "Q5_0", "Q6_K", "Q8_0"):
         raise CodegenError(f"Unsupported native GGUF weight encoding {encoding!r}.")
     try:
         precision = normalize_block_scaled_precision(raw["semantic_attrs"], "TIR block-FP8")
@@ -1106,8 +1139,9 @@ def _block_fp8_call(raw) -> dict[str, object]:
             raise CodegenError(f"{encoding} GEMV requires complete K{block_elements_k} blocks in contiguous "
                                "UINT8 rows and full local K.")
     elif encoding is not None:
-        if global_k_size % 256:
-            raise CodegenError("Native GGUF quantized GEMV requires K divisible by 256.")
+        if global_k_size % GGUF_BLOCK_ELEMENTS[encoding]:
+            raise CodegenError(f"Native GGUF {encoding} quantized GEMV requires K divisible by "
+                               f"{GGUF_BLOCK_ELEMENTS[encoding]}.")
         if value_domain["capacity"] != global_k_size:
             # The packed kernel walks whole GGUF blocks from K = 0.
             raise CodegenError("Native GGUF quantized GEMV requires an unsharded K axis.")
@@ -1129,6 +1163,7 @@ def _block_fp8_call(raw) -> dict[str, object]:
         ),
         "local_m": local_m,
         "local_names": local_names,
+        "local_m_capacity": local_m,
         "weight": _pointer(weight),
         "scale": _pointer(scale),
         "result": _pointer(result),
@@ -1296,7 +1331,7 @@ def _matmul_glu_call(raw) -> dict[str, object]:
     up_encoding = raw.get("semantic_attrs", {}).get("up_weight_encoding")
     if gate_encoding != up_encoding:
         raise CodegenError("Native GGUF MatMulGlu requires matching gate/up encodings.")
-    if gate_encoding not in (None, "IQ4_XS", "Q4_K"):
+    if gate_encoding not in (None, "IQ4_XS", "Q4_K", "Q4_0", "Q4_1", "Q5_0", "Q6_K", "Q8_0"):
         raise CodegenError(f"Unsupported native GGUF MatMulGlu encoding {gate_encoding!r}.")
     try:
         precision = normalize_glu_activation_quantization(raw.get("semantic_attrs", {}), "TIR MatMulGlu")
@@ -1315,8 +1350,9 @@ def _matmul_glu_call(raw) -> dict[str, object]:
                              for scale in (gate_scale, up_scale))):
         raise CodegenError("SM90 reciprocal MatMulGlu requires scalar BF16 activations, FP8 weights and FP32 scales.")
     if gate_encoding is not None:
-        if global_k_size % 256:
-            raise CodegenError("Native GGUF quantized MatMulGlu requires K divisible by 256.")
+        if global_k_size % GGUF_BLOCK_ELEMENTS[gate_encoding]:
+            raise CodegenError(f"Native GGUF {gate_encoding} quantized MatMulGlu requires K divisible by "
+                               f"{GGUF_BLOCK_ELEMENTS[gate_encoding]}.")
         if value_domain["capacity"] != global_k_size:
             # The packed kernel walks whole GGUF blocks from K = 0.
             raise CodegenError("Native GGUF quantized MatMulGlu requires an unsharded K axis.")
@@ -1380,6 +1416,238 @@ def _matmul_glu_call(raw) -> dict[str, object]:
             "gate_scale": gate_scale, "up_scale": up_scale,
         }, result)
     return context
+
+
+def _quantized_moe_decode_call(raw) -> dict[str, object]:
+    formals = {str(item.get("formal")) for item in raw.get("inputs", ()) if isinstance(item, Mapping)}
+    if "expert_bank" in formals:
+        return _quantized_moe_packed_decode_call(raw)
+    value = _buffer(raw, "inputs", "value")
+    router = _buffer(raw, "inputs", "router_weight")
+    gate = _buffer(raw, "inputs", "gate_weight")
+    up = _buffer(raw, "inputs", "up_weight")
+    down = _buffer(raw, "inputs", "down_weight")
+    result = _buffer(raw, "outputs", "result")
+    attrs = raw.get("semantic_attrs", {})
+    gate_encoding = attrs.get("gate_weight_encoding")
+    up_encoding = attrs.get("up_weight_encoding")
+    down_encoding = attrs.get("down_weight_encoding")
+    if gate_encoding != up_encoding:
+        raise CodegenError("TIR QuantizedMoeDecode requires matching gate/up encodings.")
+    if gate_encoding not in GGUF_BLOCK_BYTES or down_encoding not in GGUF_BLOCK_BYTES:
+        raise CodegenError(
+            f"Unsupported native GGUF MoE encodings {gate_encoding!r}/{down_encoding!r}."
+        )
+    value_shape = _static_shape(value["abi"], "logical_shape")
+    result_local = _static_shape(result["abi"], "local_capacity_shape")
+    if len(value_shape) != 2 or value_shape[0] < 1 or len(result_local) != 2:
+        raise CodegenError("TIR QuantizedMoeDecode requires rank-two token rows.")
+    # several rows (a prefill chunk) run the decode body once per row; rows must be contiguous hidden vectors
+    if value_shape[0] != 1 and not all(_moe_contiguous_strides(b["abi"]) for b in (value, result)):
+        raise CodegenError("TIR QuantizedMoeDecode multi-row calls need row-contiguous activations and results.")
+    if value["abi"]["scalar_dtype"] != "bfloat16" or int(value["abi"].get("scalar_lane_count", 1)) != 1:
+        raise CodegenError("TIR QuantizedMoeDecode requires scalar BF16 activations.")
+    router_shape = _static_shape(router["abi"], "logical_shape")
+    gate_shape = _static_shape(gate["abi"], "logical_shape")
+    up_shape = _static_shape(up["abi"], "logical_shape")
+    down_shape = _static_shape(down["abi"], "logical_shape")
+    if any(len(shape) != 3 for shape in (gate_shape, up_shape, down_shape)) or len(router_shape) != 2:
+        raise CodegenError("TIR QuantizedMoeDecode requires rank-two routing and rank-three expert banks.")
+    hidden = value_shape[1]
+    experts, intermediate, gate_row_bytes = gate_shape
+    down_rows, down_columns, down_row_bytes = down_shape
+    top_k = int(attrs["top_k"])
+    if (
+        router_shape != (experts, hidden)
+        or up_shape != gate_shape
+        or down_rows != experts
+        or down_columns != hidden
+        or intermediate <= 0
+        or top_k <= 0
+        or top_k > experts
+    ):
+        raise CodegenError("TIR QuantizedMoeDecode expert banks disagree with the decode-1 ABI.")
+    elements = GGUF_BLOCK_ELEMENTS[gate_encoding]
+    bytes_per_block = GGUF_BLOCK_BYTES[gate_encoding]
+    if hidden % elements or gate_row_bytes != hidden // elements * bytes_per_block:
+        raise CodegenError("TIR QuantizedMoeDecode gate/up rows must be whole packed blocks.")
+    down_elements = GGUF_BLOCK_ELEMENTS[down_encoding]
+    down_bytes_per_block = GGUF_BLOCK_BYTES[down_encoding]
+    if intermediate % down_elements or down_row_bytes != intermediate // down_elements * down_bytes_per_block:
+        raise CodegenError("TIR QuantizedMoeDecode down rows must be whole packed blocks.")
+    if any(not _moe_contiguous_strides(binding["abi"]) for binding in (gate, up, down, router)):
+        raise CodegenError("TIR QuantizedMoeDecode expert banks must be row-contiguous.")
+    if experts % 4 or hidden % 4 or intermediate % 4:
+        raise CodegenError(
+            "TIR QuantizedMoeDecode requires experts/hidden/intermediate divisible by 4 "
+            "for the cpu-worker multi-row kernel."
+        )
+    context = {
+        "value": _pointer(value),
+        "router_weight": _pointer(router),
+        "gate_weight": _pointer(gate),
+        "up_weight": _pointer(up),
+        "down_weight": _pointer(down),
+        "result": _pointer(result),
+        "experts": experts,
+        "intermediate": intermediate,
+        "top_k": top_k,
+        "hidden": hidden,
+        "rows": value_shape[0],
+        "gate_row_bytes": gate_row_bytes,
+        "down_row_bytes": down_row_bytes,
+        "router_groups": experts // 4,
+        "gateup_groups": top_k * intermediate // 4,
+        "hidden_groups": hidden // 4,
+        "destination_offset": emit_local_scalar_offset(result["abi"], ("0", "0")),
+        "weight_encoding": gate_encoding,
+        "down_weight_encoding": down_encoding,
+        "shared": False,
+        "packed": False,
+    }
+    if "shared_gate_weight" in formals:
+        context.update(_moe_shared_expert_context(raw, attrs, hidden))
+    return context
+
+
+def _quantized_moe_packed_decode_call(raw) -> dict[str, object]:
+    """QuantizedMoePackedSharedDecode: one [experts, expert_bytes] packed bank."""
+    from flagmega.ir.ops.nn.quantized_moe_decode import packed_expert_layout
+
+    value = _buffer(raw, "inputs", "value")
+    router = _buffer(raw, "inputs", "router_weight")
+    bank = _buffer(raw, "inputs", "expert_bank")
+    result = _buffer(raw, "outputs", "result")
+    attrs = raw.get("semantic_attrs", {})
+    gate_encoding = attrs.get("gate_weight_encoding")
+    down_encoding = attrs.get("down_weight_encoding")
+    if gate_encoding != attrs.get("up_weight_encoding"):
+        raise CodegenError("TIR QuantizedMoePackedSharedDecode requires matching gate/up encodings.")
+    if gate_encoding not in GGUF_BLOCK_BYTES or down_encoding not in GGUF_BLOCK_BYTES:
+        raise CodegenError(f"Unsupported native GGUF MoE encodings {gate_encoding!r}/{down_encoding!r}.")
+    value_shape = _static_shape(value["abi"], "logical_shape")
+    result_local = _static_shape(result["abi"], "local_capacity_shape")
+    if len(value_shape) != 2 or value_shape[0] < 1 or len(result_local) != 2:
+        raise CodegenError("TIR QuantizedMoePackedSharedDecode requires rank-two token rows.")
+    # several rows (a prefill chunk) run the decode body once per row; rows must be contiguous hidden vectors
+    if value_shape[0] != 1 and not all(_moe_contiguous_strides(b["abi"]) for b in (value, result)):
+        raise CodegenError("TIR QuantizedMoePackedSharedDecode multi-row calls need row-contiguous activations and results.")
+    if value["abi"]["scalar_dtype"] != "bfloat16" or int(value["abi"].get("scalar_lane_count", 1)) != 1:
+        raise CodegenError("TIR QuantizedMoePackedSharedDecode requires scalar BF16 activations.")
+    hidden = value_shape[1]
+    intermediate = int(attrs["intermediate_size"])
+    top_k = int(attrs["top_k"])
+    router_shape = _static_shape(router["abi"], "logical_shape")
+    if len(router_shape) != 2 or router_shape[1] != hidden:
+        raise CodegenError("TIR QuantizedMoePackedSharedDecode router must be [experts, hidden].")
+    experts = router_shape[0]
+    if hidden % GGUF_BLOCK_ELEMENTS[gate_encoding] or intermediate % GGUF_BLOCK_ELEMENTS[down_encoding]:
+        raise CodegenError("TIR QuantizedMoePackedSharedDecode expert rows must be whole packed blocks.")
+    gate_row_bytes, down_row_bytes, down_offset, expert_bytes = packed_expert_layout(
+        hidden, intermediate, gate_encoding, down_encoding)
+    if _static_shape(bank["abi"], "logical_shape") != (experts, expert_bytes):
+        raise CodegenError(
+            f"TIR QuantizedMoePackedSharedDecode expert bank must be [{experts}, {expert_bytes}] bytes.")
+    if any(not _moe_contiguous_strides(binding["abi"]) for binding in (bank, router)):
+        raise CodegenError("TIR QuantizedMoePackedSharedDecode expert bank must be row-contiguous.")
+    if not 0 < top_k <= experts or experts % 4 or hidden % 4 or intermediate % 4:
+        raise CodegenError(
+            "TIR QuantizedMoePackedSharedDecode requires 0 < top_k <= experts and experts/hidden/intermediate "
+            "divisible by 4 for the cpu-worker multi-row kernel."
+        )
+    context = {
+        "value": _pointer(value),
+        "router_weight": _pointer(router),
+        "expert_bank": _pointer(bank),
+        "result": _pointer(result),
+        "experts": experts,
+        "intermediate": intermediate,
+        "top_k": top_k,
+        "hidden": hidden,
+        "rows": value_shape[0],
+        "gate_row_bytes": gate_row_bytes,
+        "down_row_bytes": down_row_bytes,
+        "down_offset": down_offset,
+        "expert_bytes": expert_bytes,
+        "router_groups": experts // 4,
+        "gateup_groups": top_k * intermediate // 4,
+        "hidden_groups": hidden // 4,
+        "destination_offset": emit_local_scalar_offset(result["abi"], ("0", "0")),
+        "weight_encoding": gate_encoding,
+        "down_weight_encoding": down_encoding,
+        "shared": False,
+        "packed": True,
+    }
+    context.update(_moe_shared_expert_context(raw, attrs, hidden))
+    return context
+
+
+def _moe_shared_expert_context(raw, attrs, hidden: int) -> dict[str, object]:
+    """The shared expert rides the routed kernel's phases as one extra slot."""
+    shared_gate = _buffer(raw, "inputs", "shared_gate_weight")
+    shared_up = _buffer(raw, "inputs", "shared_up_weight")
+    shared_down = _buffer(raw, "inputs", "shared_down_weight")
+    gate_row = _buffer(raw, "inputs", "shared_gate_row")
+    gate_encoding = attrs.get("shared_gate_weight_encoding")
+    up_encoding = attrs.get("shared_up_weight_encoding")
+    down_encoding = attrs.get("shared_down_weight_encoding")
+    if gate_encoding != up_encoding:
+        raise CodegenError("TIR QuantizedMoeSharedDecode requires matching shared gate/up encodings.")
+    if gate_encoding not in GGUF_BLOCK_BYTES or down_encoding not in GGUF_BLOCK_BYTES:
+        raise CodegenError(
+            f"Unsupported native GGUF shared expert encodings {gate_encoding!r}/{down_encoding!r}."
+        )
+    gate_shape = _static_shape(shared_gate["abi"], "logical_shape")
+    down_shape = _static_shape(shared_down["abi"], "logical_shape")
+    row_shape = _static_shape(gate_row["abi"], "logical_shape")
+    if (len(gate_shape) != 2 or len(down_shape) != 2
+            or _static_shape(shared_up["abi"], "logical_shape") != gate_shape or row_shape != (1, hidden)):
+        raise CodegenError("TIR QuantizedMoeSharedDecode shared expert weights disagree with the decode-1 ABI.")
+    if gate_row["abi"]["scalar_dtype"] != "bfloat16" or int(gate_row["abi"].get("scalar_lane_count", 1)) != 1:
+        raise CodegenError("TIR QuantizedMoeSharedDecode requires a scalar BF16 shared gate row.")
+    shared_intermediate, shared_gate_row_bytes = gate_shape
+    down_rows, shared_down_row_bytes = down_shape
+    if shared_gate_row_bytes != hidden // GGUF_BLOCK_ELEMENTS[gate_encoding] * GGUF_BLOCK_BYTES[gate_encoding] \
+            or hidden % GGUF_BLOCK_ELEMENTS[gate_encoding]:
+        raise CodegenError("TIR QuantizedMoeSharedDecode shared gate/up rows must be whole packed blocks.")
+    down_elements = GGUF_BLOCK_ELEMENTS[down_encoding]
+    if (down_rows != hidden or shared_intermediate % down_elements
+            or shared_down_row_bytes != shared_intermediate // down_elements * GGUF_BLOCK_BYTES[down_encoding]):
+        raise CodegenError("TIR QuantizedMoeSharedDecode shared down rows must be whole packed blocks.")
+    if any(not _moe_contiguous_strides(binding["abi"]) for binding in (shared_gate, shared_up, shared_down, gate_row)):
+        raise CodegenError("TIR QuantizedMoeSharedDecode shared expert weights must be row-contiguous.")
+    if shared_intermediate % 4:
+        raise CodegenError(
+            "TIR QuantizedMoeSharedDecode requires the shared intermediate size divisible by 4 "
+            "for the cpu-worker multi-row kernel."
+        )
+    return {
+        "shared": True,
+        "shared_gate_weight": _pointer(shared_gate),
+        "shared_up_weight": _pointer(shared_up),
+        "shared_down_weight": _pointer(shared_down),
+        "shared_gate_row": _pointer(gate_row),
+        "shared_intermediate": shared_intermediate,
+        "shared_gate_row_bytes": shared_gate_row_bytes,
+        "shared_down_row_bytes": shared_down_row_bytes,
+        "shared_gateup_groups": shared_intermediate // 4,
+        "shared_weight_encoding": gate_encoding,
+        "shared_down_weight_encoding": down_encoding,
+    }
+
+
+def _moe_contiguous_strides(abi: Mapping[str, object]) -> bool:
+    shape = abi.get("logical_shape", ())
+    strides = abi.get("scalar_storage_strides", ())
+    if (not isinstance(shape, tuple) or not isinstance(strides, tuple)
+            or len(shape) != len(strides) or not shape):
+        return False
+    expected = 1
+    for extent, stride in zip(reversed(shape), reversed(strides), strict=True):
+        if stride != expected:
+            return False
+        expected *= int(extent)
+    return True
 
 
 def _boxing_call(raw) -> dict[str, object]:
@@ -2481,6 +2749,101 @@ def _gdn_convolution_call(raw) -> dict[str, object]:
     }
 
 
+def _hc_gate_scale_call(raw) -> dict[str, object]:
+    inject = _buffer(raw, "inputs", "inject")
+    value = _buffer(raw, "inputs", "value")
+    result = _buffer(raw, "outputs", "result")
+    result_abi = result["abi"]
+    local_shape = _static_shape(result_abi, "local_capacity_shape")
+    if len(local_shape) != 3:
+        raise CodegenError("TIR hc_gate_scale requires a rank-three local output.")
+    streams = local_shape[1]
+    elements = local_shape[2]
+    inject_abi = inject["abi"]
+    value_abi = value["abi"]
+    inject_shape = _static_shape(inject_abi, "local_capacity_shape")
+    value_shape = _static_shape(value_abi, "local_capacity_shape")
+    if len(inject_shape) != 2 or len(value_shape) != 2:
+        raise CodegenError("TIR hc_gate_scale requires rank-two operands.")
+    induction = "hc_gate_scale_offsets"
+    token_index = f"({induction} // {streams * elements})"
+    stream_index = f"(({induction} // {elements}) % {streams})"
+    element_index = f"({induction} % {elements})"
+    logical_shape = _static_shape(result_abi, "logical_shape")
+    logical_total = prod(logical_shape) if len(logical_shape) == 3 else None
+    if logical_total is None:
+        raise CodegenError("TIR hc_gate_scale requires a static logical output shape.")
+    attrs = raw.get("semantic_attrs", {})
+    multiplier = float(attrs.get("gate_multiplier", 2.0))
+    tile = int((raw.get("parameters") or {}).get("block_size", 1024))
+    return {
+        "inject": _pointer(inject),
+        "value": _pointer(value),
+        "result": _pointer(result),
+        "active": f"{induction} < {logical_total}",
+        "tile": tile,
+        "gate_dtype": emit_triton_scalar_type(str(inject_abi["scalar_dtype"])),
+        "result_dtype": emit_triton_scalar_type(str(result_abi["scalar_dtype"])),
+        "inject_offset": emit_local_scalar_offset(
+            inject_abi, (token_index, stream_index)),
+        "value_offset": emit_local_scalar_offset(
+            value_abi, (token_index, element_index)),
+        "result_offset": emit_local_scalar_offset(
+            result_abi, (token_index, stream_index, element_index)),
+        "gate_multiplier": repr(multiplier),
+        "local_capacity": int(prod(local_shape)),
+        "writer_active": _distributed_unique_writer_active(result_abi),
+    }
+
+
+def _ple_convolution_call(raw) -> dict[str, object]:
+    normalized = _buffer(raw, "inputs", "normalized")
+    state = _buffer(raw, "inputs", "state", 0)
+    weight = _buffer(raw, "inputs", "conv_weight")
+    result = _buffer(raw, "outputs", "result_0")
+    result_abi = result["abi"]
+    local_shape = _static_shape(result_abi, "local_capacity_shape")
+    if len(local_shape) != 2:
+        raise CodegenError("TIR PLE convolution requires a rank-two local output.")
+    local_channel = "local_channels"
+    global_channel = emit_logical_coordinate(
+        result_abi, 1, ("0", local_channel)
+    )
+    attrs = raw.get("semantic_attrs", {})
+    kernel = int(attrs["conv_kernel_size"])
+    dilation = int(attrs.get("dilation", 1))
+    history = (kernel - 1) * dilation
+    state_abi = state["abi"]
+    return {
+        "normalized": _pointer(normalized),
+        "state": _pointer(state),
+        "weight": _pointer(weight),
+        "result": _pointer(result),
+        "source_offset": emit_local_scalar_offset(normalized["abi"], ("token_index", local_channel)),
+        "result_offset": emit_local_scalar_offset(result_abi, ("token_index", local_channel)),
+        "weight_offset": emit_local_scalar_offset(
+            weight["abi"], (local_channel, *("0" for _ in weight["abi"]["logical_shape"][1:]))
+        ),
+        "weight_kernel_stride": int(weight["abi"]["scalar_storage_strides"][-1]),
+        # The state view is (1, history, channels): row stride is the channel
+        # extent, and the channel offset is constant along the history walk.
+        "state_base": emit_local_scalar_offset(state_abi, ("0", "0", local_channel)),
+        "state_history_stride": int(state_abi["scalar_storage_strides"][1]),
+        "tokens": local_shape[0],
+        "local_capacity": local_shape[-1],
+        "active_channels": emit_active_extent(result_abi, 1),
+        "global_channel": global_channel,
+        "history": history,
+        "kernel": kernel,
+        "dilation": dilation,
+        "tile": int(raw["parameters"]["tile_channels"]),
+        # Mutable state is shared across broadcast replicas. Elect one
+        # representative for every distinct result shard so replicas do not
+        # apply the recurrence repeatedly to the same state coordinates.
+        "writer_active": _distributed_unique_writer_active(result_abi),
+    }
+
+
 def _r004_gdn_phase_call(raw) -> dict[str, object]:
     """Consume the package's native projection, preserving ordered pointer ABI.
 
@@ -2598,11 +2961,8 @@ def _gdn_recurrent_call(raw) -> dict[str, object]:
             f"TIR GDN recurrent {raw.get('variant')!r} variant requires exactly "
             f"one owner-local row; got {local_m}."
         )
-    if local_m > _MAX_OWNER_LOCAL_ROWS:
-        raise CodegenError(
-            "TIR GDN recurrent supports at most "
-            f"{_MAX_OWNER_LOCAL_ROWS} owner-local rows; got {local_m}."
-        )
+    # The Triton row bound (_MAX_OWNER_LOCAL_ROWS) is checked where the Triton
+    # source is rendered: a cpu_worker prefill chunk carries one row per token.
     row_coordinate = "recurrent_token" if local_m != 1 else None
     rows = (
         tuple("0" for _ in local_shape[:-1]) if row_coordinate is None
@@ -2621,7 +2981,7 @@ def _gdn_recurrent_call(raw) -> dict[str, object]:
     b_encoding = attrs.get("b_weight_encoding")
     a_encoding = attrs.get("a_weight_encoding")
     for encoding in (b_encoding, a_encoding):
-        if encoding not in (None, "IQ4_XS", "Q4_K"):
+        if encoding not in (None, "IQ4_XS", "Q4_K", "Q4_0", "Q4_1", "Q5_0", "Q6_K", "Q8_0"):
             raise CodegenError(f"Unsupported native GGUF recurrent encoding {encoding!r}.")
     distributed_data = result_abi.get("distributed_type")
     uniform_projection_rows = distributed_data is not None and tiles_stay_within_groups(
@@ -2645,6 +3005,15 @@ def _gdn_recurrent_call(raw) -> dict[str, object]:
         "local_m": local_m,
         "z_offset": emit_local_scalar_offset(z["abi"], (*rows, local_value)),
         "result_offset": emit_local_scalar_offset(result_abi, (*rows, local_value)),
+        # cpu_worker token rows: the template walks a prefill chunk token after token (gdn_token) from the
+        # unoffset buffers, so the state carries from one token to the next.
+        "rows": local_shape[0],
+        "qkv_buffer": _pointer(qkv),
+        "projection_buffer": _pointer(projection_input),
+        "qkv_row": emit_local_scalar_offset(qkv["abi"], ("gdn_token", "0")),
+        "projection_row": emit_local_scalar_offset(projection_input["abi"], ("gdn_token", "0")),
+        "token_z_offset": emit_local_scalar_offset(z["abi"], ("gdn_token", local_value)),
+        "token_result_offset": emit_local_scalar_offset(result_abi, ("gdn_token", local_value)),
         "local_capacity": local_shape[-1],
         "active_values": emit_active_extent(result_abi, 1),
         "global_value": global_value,
@@ -2668,6 +3037,7 @@ def _gdn_recurrent_call(raw) -> dict[str, object]:
         "round_core": bool(attrs.get("round_core", False)),
         "gate_math_mode": attrs.get("gate_math_mode", "accurate"),
         "accurate_norm_silu": attrs.get("norm_math_mode", "fast") == "accurate",
+        "output_gate_mode": attrs.get("output_gate_mode", "silu"),
         "writer_active": _distributed_unique_writer_active(result_abi),
         "b_weight_encoding": b_encoding,
         "a_weight_encoding": a_encoding,
@@ -4005,17 +4375,21 @@ def _norm_apply_parameter_offset(
 ) -> str:
     result_shape = _static_shape(result_abi, "logical_shape")
     parameter_shape = _static_shape(parameter_abi, "logical_shape")
-    suffix_shape = result_shape[axis:]
-    if len(parameter_shape) != len(suffix_shape) or any(
+    # Parameters are end-aligned on the result shape. Rank-equal parameters cover the
+    # normalized suffix exactly (start == axis, coordinates identical to the suffix form);
+    # opt-in wider_parameters nodes may cover axes before the suffix, broadcasting
+    # through unit dimensions.
+    start = len(result_shape) - len(parameter_shape)
+    if start < 0 or start > axis or any(
         actual not in {1, expected}
-        for actual, expected in zip(parameter_shape, suffix_shape, strict=True)
+        for actual, expected in zip(parameter_shape, result_shape[start:], strict=True)
     ):
         raise CodegenError(
             f"TIR NormApply {name} is not broadcastable to normalized suffix "
-            f"{suffix_shape}: got {parameter_shape}."
+            f"{result_shape[axis:]}: got {parameter_shape}."
         )
     global_parameter_coordinates = tuple(
-        "0" if extent == 1 else logical_coordinates[axis + index]
+        "0" if extent == 1 else logical_coordinates[start + index]
         for index, extent in enumerate(parameter_shape)
     )
     if str(parameter_abi["coordinate_space"]) == "canonical_global":
@@ -4027,7 +4401,7 @@ def _norm_apply_parameter_offset(
     parameter_local = _static_shape(parameter_abi, "local_capacity_shape")
     result_local = _static_shape(result_abi, "local_capacity_shape")
     local_parameter_coordinates = tuple(
-        "0" if extent == 1 else local_coordinates[axis + index]
+        "0" if extent == 1 else local_coordinates[start + index]
         for index, extent in enumerate(parameter_shape)
     )
     for index, extent in enumerate(parameter_shape):
@@ -4038,7 +4412,7 @@ def _norm_apply_parameter_offset(
                     "non-unit local extent."
                 )
             continue
-        result_axis = axis + index
+        result_axis = start + index
         if (
             parameter_local[index] != result_local[result_axis]
             or not _same_axis_mapping(
@@ -4107,6 +4481,8 @@ def _elementwise_call(raw) -> dict[str, object]:
         fusion_value,
         "math_mode":
         raw.get("semantic_attrs", {}).get("math_mode", "fast"),
+        "floor_epsilon":
+        float(raw.get("semantic_attrs", {}).get("floor_epsilon", 1e-6)),
         "lhs":
         _scalar_expression(lhs) if lhs_is_scalar else _pointer(lhs),
         "lhs_scalar_type":
@@ -6414,6 +6790,7 @@ def _encode_qkv_rope_with_cache(
     v,
     *,
     partial_sources=None,
+    inline_stats=False,
 ) -> dict[str, object]:
     """Build the apply-only context for materialized QKV and statistics."""
 
@@ -6435,7 +6812,7 @@ def _encode_qkv_rope_with_cache(
     k_axis = _normalized_axis(attrs, "k_axis", len(qkv_layout))
     q_context = _qkv_norm_rope_context(
         q,
-        _buffer(raw, "inputs", "q_stats") if partial_sources is None else None,
+        _buffer(raw, "inputs", "q_stats") if not inline_stats else None,
         q_scale,
         q_bias,
         cosine,
@@ -6453,7 +6830,7 @@ def _encode_qkv_rope_with_cache(
     )
     k_context = _qkv_norm_rope_context(
         k,
-        _buffer(raw, "inputs", "k_stats") if partial_sources is None else None,
+        _buffer(raw, "inputs", "k_stats") if not inline_stats else None,
         k_scale,
         k_bias,
         cosine,
@@ -9199,6 +9576,8 @@ _FAMILY_ENCODERS = {
     "interleaved_projection": interleaved_projection_call,
     "distributed_boxing": _boxing_call,
     "gdn_convolution": _gdn_convolution_call,
+    "ple_convolution": _ple_convolution_call,
+    "hc_gate_scale": _hc_gate_scale_call,
     "gdn_recurrent": _gdn_recurrent_call,
     "add_norm_stats": _add_norm_stats_call,
     "vectorized_add_norm_stats": vectorized_add_norm_stats_call,
@@ -9208,6 +9587,7 @@ _FAMILY_ENCODERS = {
     "norm_apply": _norm_apply_call,
     "gated_norm_apply": _gated_norm_apply_call,
     "matmul_glu": _matmul_glu_call,
+    "quantized_moe_decode": _quantized_moe_decode_call,
     "elementwise": _elementwise_call,
     "norm_stats": _norm_stats_call,
     "dense_matmul": _dense_matmul_call,

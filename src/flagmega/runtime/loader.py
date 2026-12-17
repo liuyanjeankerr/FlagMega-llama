@@ -36,6 +36,9 @@ def _register_builtin_packages() -> None:
     package_registry.register("tir_call_graph_cpp/v1", "iluvatar-bi-v150", create_cpp_tir_runtime)
     for target in ("nvidia-sm89", "nvidia-sm90", "nvidia-sm120"):
         package_registry.register("tir_call_graph_cpp/v1", target, create_cpp_tir_runtime)
+    # The CPU target's package is a host shared library; the adapter's device
+    # handling is per-target inside the module, not here.
+    package_registry.register("tir_call_graph_cpp/v1", "cpu-aarch64", create_cpp_tir_runtime)
     # Ada (sm_89, e.g. RTX 4090) runs the same portable TIR call graph.
     package_registry.register("tir_call_graph/v1", "nvidia-sm89", create_tir_runtime)
     # The TIR call-graph runtime is model- and platform-neutral; the RDNA path
@@ -48,7 +51,7 @@ _register_builtin_packages()
 
 
 def load(path: str | Path, *, device: str | None = None, shared_rdata=None, diagnostic_resources=None,
-         frozen_native=None, expert_bank_pins=None):
+         frozen_native=None, expert_bank_pins=None, worker_count=None):
     artifact = Path(path).resolve()
     if frozen_native is not None:
         from flagmega.runtime.frozen_native import FrozenNativeSpecializations
@@ -123,6 +126,22 @@ def load(path: str | Path, *, device: str | None = None, shared_rdata=None, diag
         if not isinstance(result, GeneratedTirCallGraphModule):
             raise ArtifactError("Diagnostic resources require the normal TIR call-graph runtime.")
         result._bind_diagnostic_resources(diagnostic_context)
+    if worker_count is not None:
+        contract = codegen.get("cpu_execution")
+        maximum = contract.get("worker_count") if isinstance(contract, Mapping) else None
+        if (
+            device is None or target != "cpu-aarch64"
+            or not isinstance(contract, Mapping)
+            or contract.get("execution_policy") != "cpu-worker/v1"
+        ):
+            raise ArtifactError("Runtime worker_count requires a loaded cpu-worker/v1 Artifact.")
+        if type(worker_count) is not int or type(maximum) is not int or not 1 <= worker_count <= maximum:
+            raise ArtifactError(
+                f"Runtime worker_count must be between 1 and the Artifact maximum {maximum}."
+            )
+        if shared_rdata is not None:
+            return result.load(device, shared_rdata=shared_rdata, worker_count=worker_count)
+        return result.load(device, worker_count=worker_count)
     if shared_rdata is not None:
         from flagmega.runtime.module import GeneratedTirCallGraphModule
         if device is None or not isinstance(result, GeneratedTirCallGraphModule):

@@ -52,6 +52,9 @@ from .simple import (
     GdnCandidateProvider,
     GreedySampleCandidateProvider,
     MatmulGluCandidateProvider,
+    HcGateScaleCandidateProvider,
+    PleCandidateProvider,
+    QuantizedMoeDecodeCandidateProvider,
     RmsNormCandidateProvider,
 )
 from .sparse_experts import SparseExpertsCandidateProvider
@@ -98,6 +101,9 @@ def default_triton_candidate_registry() -> TritonCandidateProviderRegistry:
             AddNormStatsCandidateProvider(),
             VectorizedAddNormStatsCandidateProvider(),
             GdnCandidateProvider(),
+            HcGateScaleCandidateProvider(),
+            PleCandidateProvider(),
+            QuantizedMoeDecodeCandidateProvider(),
             DistributedBoxingCandidateProvider(),
     ):
         registry.add(provider)
@@ -127,6 +133,9 @@ __all__ = [
     "GreedySampleCandidateProvider",
     "MatmulGluCandidateProvider",
     "MhcCandidateProvider",
+    "HcGateScaleCandidateProvider",
+    "PleCandidateProvider",
+    "QuantizedMoeDecodeCandidateProvider",
     "GatedNormApplyCandidateProvider",
     "NormApplyCandidateProvider",
     "NormStatsCandidateProvider",

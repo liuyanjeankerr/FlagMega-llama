@@ -63,6 +63,23 @@ class Compiler:
             if configure is None:
                 raise StageError(f"Target {self.target.name!r} has no heterogeneous planning contract.")
             self.target = configure(protocol)
+        if self.options.execution_policy is not None or self.options.worker_count is not None:
+            configure = getattr(self.target, "with_execution_policy", None)
+            if configure is None:
+                raise StageError(
+                    f"Target {self.target.name!r} does not support explicit execution policies."
+                )
+            self.target = configure(
+                self.options.execution_policy or self.target.default_execution_policy,
+                worker_count=self.options.worker_count,
+            )
+        if self.options.weight_quantization is not None:
+            configure = getattr(self.target, "with_weight_quantization", None)
+            if configure is None:
+                raise StageError(
+                    f"Target {self.target.name!r} does not support weight quantization."
+                )
+            self.target = configure(self.options.weight_quantization)
         if self.options.codegen_backend is not None:
             # Bind after target configuration, which may reconstruct the target.
             self.target.codegen_backend = self.options.codegen_backend

@@ -118,11 +118,13 @@ def describe_tir_package(
     owned_origins = (function_pool_origins(
         bindings, bank_row_strides(module, verify_buffer_plan(module)), entry=module.entry)
         if pool_function_arguments else {})
+    platform, _ = module_template_target(module)
     encoded_calls = {
         name: prepare_kernel_calls(
             bindings[name]["call_abi"]["kernel_calls"],
             function_name=name,
             owned_pool_origins=owned_origins.get(name),
+            platform=platform,
         )
         for name in function_names
     }
@@ -134,7 +136,7 @@ def describe_tir_package(
         encoded_calls = {
             name: prepare_kernel_calls(bindings[name]["call_abi"]["kernel_calls"], function_name=name,
                                        readonly_device_views=nvidia_readonly_plan.views,
-                                       owned_pool_origins=owned_origins.get(name))
+                                       owned_pool_origins=owned_origins.get(name), platform=platform)
             for name in function_names
         }
     trace_plan = None

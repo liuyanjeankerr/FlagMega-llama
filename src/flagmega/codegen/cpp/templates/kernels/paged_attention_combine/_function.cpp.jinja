@@ -9,8 +9,13 @@
    numerically stable -- rescaling against a running maximum instead would
    change the result. #}
 static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{% if attention_combine_worker | default(false) %}
+{{ entry.mesh_coordinates(worker=true) }}
+{{ entry.worker_identity() }}
+{% else %}
 {{ entry.mesh_coordinates() }}
 {{ entry.thread_identity() }}
+{% endif %}
     auto *const ftt_partial_max = {{ call.partial_max | cppexpr }};
     auto *const ftt_partial_sum = {{ call.partial_sum | cppexpr }};
     auto *const ftt_partial_accumulator = {{ call.partial_accumulator | cppexpr }};
@@ -87,6 +92,12 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% endif %}
         ftt_result[{{ call.result_offset | cppexpr }}] =
             ftt::store_as(ftt_result, attention_merged);
+{% if cpu_attention_diagnostic %}
+        if (_ftt_attention_diagnostic_active) {
+            _ftt_attention_diagnostic[{{ call.result_offset | cppexpr }}] =
+                ftt_result[{{ call.result_offset | cppexpr }}];
+        }
+{% endif %}
     }
 }
 

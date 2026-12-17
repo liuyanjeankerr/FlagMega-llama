@@ -53,6 +53,12 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             ftt_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(
                 ftt_result,
                 ftt::to_float(ftt::store_as(ftt_source, norm_apply_output)));
+{% if cpu_attention_diagnostic and call.call == cpu_attention_diagnostic.post_norm_call %}
+            if (_ftt_attention_diagnostic_active && shard_index == 0) {
+                _ftt_post_norm_diagnostic[{{ call.result_offset | cppexpr }}] =
+                    ftt_result[{{ call.result_offset | cppexpr }}];
+            }
+{% endif %}
         }
     }
 }

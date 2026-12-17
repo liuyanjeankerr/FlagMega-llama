@@ -226,7 +226,7 @@ def _decompose_paged_attention(module: IRModule, target: Target) -> IRModule:
     # The split count is a property of the attention work (context geometry and
     # the GQA group), not of the mesh shape; the mesh only says which split
     # counts are expressible.
-    ntt = backend_for(module) == "ntt"
+    ntt = backend_for(module, target=target) == "ntt"
     decompose_paged_attention_rule = _ntt_decompose_paged_attention_rule if ntt else _ftt_decompose_paged_attention_rule
     paged_attention_split_plan = _ntt_paged_attention_split_plan if ntt else _ftt_paged_attention_split_plan
     paged_attention_work = _ntt_paged_attention_work if ntt else _ftt_paged_attention_work
@@ -607,7 +607,9 @@ register_stage(
         "fuse-distributed-ops",
         "frozen_constants",
         "distributed_ops_fused",
-        lambda module, target: fuse_distributed_ops(module, fusion_rules=target.pre_post_ops_rules()),
+        lambda module, target: fuse_distributed_ops(
+            module, fusion_rules=target.pre_post_ops_rules(),
+            allow_direct_qkv_linear=(getattr(target, "name", "") == "cpu-aarch64")),
         compatible_input_stages=frozenset({"gather_reduce_add_norm_apply_fused", "gather_reduce_norm_apply_fused"}),
     ))
 register_stage(Stage("lower-tir", "selected_tir_variants", "selected_tir", _lower_to_tir,

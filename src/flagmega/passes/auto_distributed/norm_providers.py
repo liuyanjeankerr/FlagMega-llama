@@ -108,14 +108,18 @@ class NormApplyCandidateProvider(DistributedCandidateProviderBase):
             )
             assert isinstance(partial_stats, DistributedType)
             stats_type = replace(partial_stats, partial=None)
-            suffix_policies = tuple(policies[axis:])
+            # Parameters are end-aligned on the value shape: rank-equal parameters cover
+            # the normalized suffix (start == axis, identical to the suffix policies);
+            # wider_parameters nodes cover axes before the suffix and take those policies.
+            scale_policies = tuple(policies[value.rank - scale.rank:])
+            bias_policies = tuple(policies[value.rank - bias.rank:])
             try:
                 scale_type = DistributedType(
-                    scale, suffix_policies, context.placement,
+                    scale, scale_policies, context.placement,
                     exclusive=input_type.exclusive,
                 )
                 bias_type = DistributedType(
-                    bias, suffix_policies, context.placement,
+                    bias, bias_policies, context.placement,
                     exclusive=input_type.exclusive,
                 )
                 inputs = (

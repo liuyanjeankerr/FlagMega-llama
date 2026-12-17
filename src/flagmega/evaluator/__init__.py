@@ -41,6 +41,11 @@ from flagmega.ir.ops.nn._paged_attention_state import (
     PagedAttentionStateConfig,
     create_paged_attention_state,
 )
+from flagmega.ir.ops.nn._ple_state import (
+    PleState,
+    PleStateConfig,
+    create_ple_state,
+)
 from flagmega.ir.ops.nn.embedding import embedding
 from flagmega.ir.ops.nn.gated_delta_net import gated_delta_net
 from flagmega.ir.ops.nn.gdn_convolution import gated_delta_net_convolution
@@ -66,12 +71,15 @@ __all__ = [
     "KdaStateConfig",
     "PagedAttentionState",
     "PagedAttentionStateConfig",
+    "PleState",
+    "PleStateConfig",
     "TorchEvaluator",
     "NumpyMaterializationContext",
     "block_scaled_linear",
     "create_gdn_state",
     "create_kda_state",
     "create_paged_attention_state",
+    "create_ple_state",
     "dynamic_block_quant_dequant",
     "embedding",
     "gated_delta_net",

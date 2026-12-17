@@ -161,7 +161,7 @@ class PagedAttentionState:
     def sequence_length(self) -> int:
         return int(self.seq_lens[0].item())
 
-    def validate(self, *, dynamic_values: bool = True) -> None:
+    def validate(self, *, dynamic_values: bool = True, additional_tokens: int = 0) -> None:
         torch = _torch()
         dtype = getattr(torch, self.config.cache_dtype.value)
         if tuple(self.kv_caches.shape) != self.config.storage_shape or self.kv_caches.dtype != dtype:
@@ -177,11 +177,12 @@ class PagedAttentionState:
         for name, value, shape, dtype in contracts:
             if tuple(value.shape) != shape or value.dtype != dtype:
                 raise EvaluationError(f"Paged-attention {name} must be {dtype}{shape}.")
-        if not dynamic_values:
+        if not dynamic_values and not additional_tokens:
             return
-        if self.sequence_length < 0 or self.sequence_length > self.config.max_sequence_length:
+        pending_length = self.sequence_length + additional_tokens
+        if pending_length < 0 or pending_length > self.config.max_sequence_length:
             raise EvaluationError("Paged-attention sequence length is outside cache capacity.")
-        self._validate_page_table(self.sequence_length)
+        self._validate_page_table(pending_length)
 
     def _validate_page_table(self, length: int) -> None:
         torch = _torch()

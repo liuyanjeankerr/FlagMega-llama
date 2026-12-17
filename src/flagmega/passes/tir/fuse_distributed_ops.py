@@ -19,18 +19,22 @@ from flagmega.rules.ntt.fuse_gather_reduce_qkv_rope_with_cache import fuse_gathe
 from flagmega.rules.ftt.fuse_gather_reduce_qkv_rope_with_cache import fuse_gather_reduce_qkv_rope_with_cache_rule
 
 
-def fuse_distributed_ops(module, *, fusion_rules=()):
+def fuse_distributed_ops(module, *, fusion_rules=(), allow_direct_qkv_linear=False):
     # Preserve the explicit BF16 boundary before generic fusion absorbs its
     # widening into an elementwise producer. A partial owner sum still needs
     # that boundary to prove that local fan-in is one before early rounding.
     fuse_gather_reduce_add_norm_apply_rule = _ntt_fuse_gather_reduce_add_norm_apply_rule if backend_for(module) == "ntt" else _ftt_fuse_gather_reduce_add_norm_apply_rule
     fuse_gather_reduce_norm_apply_rule = _ntt_fuse_gather_reduce_norm_apply_rule if backend_for(module) == "ntt" else _ftt_fuse_gather_reduce_norm_apply_rule
-    fuse_gather_reduce_qkv_rope_with_cache_rule = _ntt_fuse_gather_reduce_qkv_rope_with_cache_rule if backend_for(module) == "ntt" else _ftt_fuse_gather_reduce_qkv_rope_with_cache_rule
+    if backend_for(module) == "ntt":
+        qkv_rope_fusion_rule = _ntt_fuse_gather_reduce_qkv_rope_with_cache_rule(
+            allow_direct_linear=allow_direct_qkv_linear)
+    else:
+        qkv_rope_fusion_rule = _ftt_fuse_gather_reduce_qkv_rope_with_cache_rule()
     module = fuse_materialized_reduction_rounding(module)
     module = promote_partial_matmul(module)
     rewritten = DataflowPass(
         "FuseDistributedOps",
-        (fuse_gather_reduce_qkv_rope_with_cache_rule(),
+        (qkv_rope_fusion_rule,
          fuse_gather_reduce_add_norm_apply_rule(), fuse_gather_reduce_norm_apply_rule(),
          *fusion_rules),
         rewrite_constants=False,

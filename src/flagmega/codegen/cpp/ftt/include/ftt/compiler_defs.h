@@ -9,6 +9,12 @@
 // selects which arch backend the headers specialize against, so kernel code
 // stays arch-neutral and only `arch/<name>/*` changes per target.
 
+#if defined(FTT_ARCH_CPU)
+#if defined(FTT_ARCH_ILUVATAR) || defined(FTT_ARCH_NVIDIA) || defined(__CUDACC__) || defined(__CUDA_ARCH__)
+#error "FTT_ARCH_CPU selects host compilation; it cannot combine with a device arch."
+#endif
+#endif
+
 #if defined(__ILUVATAR__) || defined(FTT_ARCH_ILUVATAR)
 #define FTT_ARCH_ILUVATAR 1
 #endif
@@ -44,6 +50,16 @@
 #define FTT_HOST
 #define FTT_HOST_DEVICE
 #define FTT_GLOBAL extern "C"
+#endif
+
+#if defined(FTT_ARCH_CPU)
+// The generated module source spells CUDA storage qualifiers (__device__,
+// __shared__) unconditionally; a plain host toolchain has no such keywords.
+// A CPU package has no device/global distinction, so they compile away to
+// ordinary static/global storage and every address is coherent.
+#define __device__
+#define __shared__
+#define __constant__
 #endif
 
 // Device-compilation guard.

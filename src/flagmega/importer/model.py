@@ -71,16 +71,46 @@ def _register_builtin_importers() -> None:
                                                                   **options).import_module(),
         execution_modes=frozenset({"decode-1"}),
     ))
-    importer_registry.register(
+def _import_qwen35_moe(source: Checkpoint, layer: int | None, revision: str | None, **options) -> IRModule:
+    if source.config.get("quantization_config", {}).get("quant_method") == "gguf":
+        from flagmega.importer.qwen3_5_moe.gguf import Qwen35MoeGgufImporter
+
+        if options.get("execution_phase", "decode") != "decode":
+            raise ImporterError("GGUF Qwen3.5 MoE decode currently supports only the decode-1 execution phase.")
+        return Qwen35MoeGgufImporter(source, layer=layer, revision=revision, **options).import_module()
+    return Qwen35MoeImporter(source, layer=layer, revision=revision, **options).import_module()
+
+
+importer_registry.register(
         ModelImporterSpec(
             "qwen3.5_moe",
             frozenset({"Qwen3_5MoeForConditionalGeneration", "Qwen3_5MoeForCausalLM"}),
             frozenset({"qwen3_5_moe", "qwen3_5_moe_text"}),
-            lambda source, layer, revision, **options: Qwen35MoeImporter(source, layer=layer, revision=revision, **
-                                                                         options).import_module(),
-            lambda source, revision, **options: Qwen35MoeImporter(source, revision=revision, **options).import_module(),
+            lambda source, layer, revision, **options: _import_qwen35_moe(source, layer, revision, **options),
+            lambda source, revision, **options: _import_qwen35_moe(source, None, revision, **options),
             execution_modes=frozenset({"decode-1", "prefill"}),
             numerical_profiles={VLLM_AE10_INDUCTOR_LEVEL3: apply_qwen35_moe_vllm_profile},
+        ))
+
+
+def _import_qwen4(source: Checkpoint, layer: int | None, revision: str | None, **options) -> IRModule:
+    if layer is not None:
+        raise ImporterError("Qwen4 imports the full model only; HC/PLE depend on the complete stream.")
+    if source.config.get("quantization_config", {}).get("quant_method") != "gguf":
+        raise ImporterError("Qwen4 currently requires a native GGUF checkpoint.")
+    from flagmega.importer.qwen4.gguf import Qwen4GgufImporter
+
+    return Qwen4GgufImporter(source, layer=None, revision=revision, **options).import_module()
+
+
+importer_registry.register(
+        ModelImporterSpec(
+            "qwen4",
+            frozenset({"Qwen4ForConditionalGeneration"}),
+            frozenset({"qwen4"}),
+            lambda source, layer, revision, **options: _import_qwen4(source, layer, revision, **options),
+            lambda source, revision, **options: _import_qwen4(source, None, revision, **options),
+            execution_modes=frozenset({"decode-1", "prefill"}),
         ))
 
 

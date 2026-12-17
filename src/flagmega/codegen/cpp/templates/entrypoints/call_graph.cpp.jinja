@@ -31,6 +31,10 @@
         }
     }
 {% elif event.kind == "function_call" %}
+{% set capture_attention = cpu_attention_diagnostic and event.call == cpu_attention_diagnostic.event %}
+{% if capture_attention %}
+    _ftt_attention_diagnostic_active = true;
+{% endif %}
 {# `arguments` is a comma-separated argument list in the renderer's shared
    expression dialect, so each element needs translating, not the whole string.
    The callee's Triton name carries a `__consumer` role suffix; a C++ package
@@ -43,6 +47,9 @@
     }
 {% else %}
     {{ callee_symbol }}({{ event.arguments | cppargs }}{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
+{% endif %}
+{% if capture_attention %}
+    _ftt_attention_diagnostic_active = false;
 {% endif %}
 {% else %}
 {% if event.barrier_before %}
@@ -154,6 +161,104 @@ FTT_GLOBAL void {{ symbol }}(
 // the Python runtime obtained from `tensor.data_ptr()`.
 {% if platform == "nvidia" %}
 {% include "entrypoints/_nvidia_launch.cpp.jinja" %}
+{% elif platform == "cpu" %}
+{# OpenMP grid emulation: the whole launch -- every block of the grid, each
+   with its `block_threads` threads -- runs as ONE `omp parallel` team of
+   grid * block_threads threads.  Each emulated thread derives its (block,
+   thread) identity from the OpenMP thread number inside the region.  All
+   blocks stay resident for the entire launch, which is what the arch
+   layer's per-block barriers and the grid-barrier counter protocol need;
+   a sequential one-block-at-a-time loop could not honor a grid barrier's
+   write-before / read-after contract. #}
+extern "C" int flagmega_launch(void **arguments, void *stream) {
+    if (arguments == nullptr) {
+        return -1;
+    }
+    (void)stream;
+    const int ftt_emulated_blocks = static_cast<int>({{ grid[0] }}LL * {{ grid[1] }}LL * {{ grid[2] }}LL);
+    const int ftt_block_threads = {{ block_threads }};
+    const int ftt_requested_threads = ftt_emulated_blocks * ftt_block_threads;
+    if (ftt_requested_threads <= 0
+        || ftt_requested_threads > ftt::arch::CPU_MAX_TEAM_THREADS) {
+        return -2;
+    }
+{% if distributed_entry %}
+    if ({{ grid_barrier_counter_slots }} > ftt::arch::CPU_MAX_TEAM_THREADS) {
+        return -2;
+    }
+{% endif %}
+    std::lock_guard<std::mutex> ftt_launch_guard(ftt::arch::cpu_detail::launch_mutex);
+    ftt::arch::cpu_detail::prepare_launch();
+{% if distributed_entry %}
+    for (int index = 0; index < {{ grid_barrier_counter_slots }}; ++index) {
+        _ftt_grid_barrier_counters[index] = 0;
+    }
+{% endif %}
+    const bool ftt_trace = ftt::arch::cpu_trace_enabled();
+    const auto ftt_t0 = ftt::arch::cpu_trace_clock();
+    if (ftt_trace) {
+        std::fprintf(stderr, "[ftt-cpu] enter {{ symbol }} blocks=%d threads=%d\\n",
+                     ftt_emulated_blocks, ftt_block_threads);
+    }
+{% set workspace_snapshot = cpu_diagnostic_pools.get("workspace") %}
+{% set block_local_snapshot = cpu_diagnostic_pools.get("block_local_data") %}
+{% if workspace_snapshot %}
+    ftt::arch::cpu_detail::snapshot_base =
+        reinterpret_cast<unsigned char *>(
+            arguments[{{ workspace_snapshot.argument_index }}]);
+    ftt::arch::cpu_detail::snapshot_limit =
+        ftt::arch::cpu_detail::snapshot_base + {{ workspace_snapshot.nbytes }}LL;
+{% else %}
+    ftt::arch::cpu_detail::snapshot_base = nullptr;
+    ftt::arch::cpu_detail::snapshot_limit = nullptr;
+{% endif %}
+{% if block_local_snapshot %}
+    ftt::arch::cpu_detail::snapshot_base2 =
+        reinterpret_cast<unsigned char *>(
+            arguments[{{ block_local_snapshot.argument_index }}]);
+    ftt::arch::cpu_detail::snapshot_limit2 =
+        ftt::arch::cpu_detail::snapshot_base2 + {{ block_local_snapshot.nbytes }}LL;
+{% else %}
+    ftt::arch::cpu_detail::snapshot_base2 = nullptr;
+    ftt::arch::cpu_detail::snapshot_limit2 = nullptr;
+{% endif %}
+#pragma omp parallel num_threads(ftt_requested_threads)
+    {
+#if defined(_OPENMP)
+        const int actual_threads = omp_get_num_threads();
+        const int linear = omp_get_thread_num();
+#else
+        const int actual_threads = 1;
+        const int linear = 0;
+#endif
+        ftt::arch::cpu_detail::validate_launch_team(
+            ftt_requested_threads, actual_threads, linear);
+#pragma omp barrier
+        if (!ftt::arch::cpu_detail::launch_failed()) {
+            ftt::arch::set_cpu_thread(ftt_block_threads);
+{% if sme_arena_elems %}
+        // GPU shared memory is per-CTA; route this emulated thread's shared
+        // accesses to its own block's arena slice (see module.cpp.jinja).
+        _ftt_sme_arena = _ftt_sme_arena_pool[ftt::arch::block_id()];
+{% endif %}
+        {{ symbol }}(
+{% for argument in signature_arguments %}
+            reinterpret_cast<{{ argument_types[argument].type }} *>(arguments[{{ loop.index0 }}]){{ "," if not loop.last }}
+{% endfor %}
+        );
+        }
+    }
+    if (!ftt::arch::cpu_detail::launch_failed()) {
+        ftt::arch::cpu_detail::flush_deferred_stores();
+    }
+    if (ftt_trace) {
+        std::fprintf(stderr, "[ftt-cpu] {{ symbol }} blocks=%d threads=%d %.3fs status=%d\\n",
+                     ftt_emulated_blocks, ftt_block_threads,
+                     ftt::arch::cpu_trace_seconds(ftt_t0),
+                     ftt::arch::cpu_detail::launch_status.load());
+    }
+    return ftt::arch::cpu_detail::launch_status.load();
+}
 {% else %}
 extern "C" int flagmega_launch(void **arguments, void *stream) {
     if (arguments == nullptr) {
@@ -184,5 +289,45 @@ extern "C" int flagmega_launch(void **arguments, void *stream) {
 extern "C" int flagmega_argument_count() { return {{ signature_arguments | length }}; }
 
 extern "C" int flagmega_abi_version() { return FLAGMEGA_CPP_ABI_VERSION; }
+
+{% if cpu_attention_diagnostic %}
+extern "C" void *flagmega_attention_diagnostic_data() {
+    return _ftt_attention_diagnostic;
+}
+
+extern "C" unsigned long long flagmega_attention_diagnostic_size() {
+    return {{ cpu_attention_diagnostic.capacity }}ULL;
+}
+
+extern "C" void *flagmega_after_attention_diagnostic_data() {
+    return _ftt_after_attention_diagnostic;
+}
+
+extern "C" unsigned long long flagmega_after_attention_diagnostic_size() {
+    return {{ cpu_attention_diagnostic.capacity }}ULL;
+}
+
+extern "C" void *flagmega_post_norm_diagnostic_data() {
+    return _ftt_post_norm_diagnostic;
+}
+
+extern "C" unsigned long long flagmega_post_norm_diagnostic_size() {
+    return {{ cpu_attention_diagnostic.capacity }}ULL;
+}
+
+extern "C" void *flagmega_gate_up_diagnostic_data() {
+    return _ftt_gate_up_diagnostic;
+}
+
+extern "C" unsigned long long flagmega_gate_up_diagnostic_size() {
+    return {{ cpu_attention_diagnostic.gate_up_capacity }}ULL;
+}
+{% endif %}
+
+{% if platform == "cpu" %}
+extern "C" const char *flagmega_execution_policy() { return "{{ execution_policy }}"; }
+
+extern "C" int flagmega_worker_count() { return {{ worker_count }}; }
+{% endif %}
 
 {% endif %}

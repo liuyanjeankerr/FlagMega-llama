@@ -43,6 +43,7 @@ from flagmega.ir import (
     verify_module,
 )
 from flagmega.ir.model import _to_data
+from flagmega.weight_quantization import uses_int8_weights
 
 if TYPE_CHECKING:
     from flagmega.diagnostics import Dumper
@@ -123,6 +124,11 @@ def write_artifact(
         from flagmega.ir import verify_buffer_plan
 
         plan = verify_buffer_plan(module)
+    if uses_int8_weights(module) and codegen_backend != "cpp":
+        raise ArtifactError(
+            "int8 weights are only implemented by the C++ backend; "
+            f"codegen_backend is {codegen_backend!r}."
+        )
     if checkpoint is not None and module.stage != "bufferized_tir":
         raise ArtifactError("Readonly data can only be packed from bufferized_tir.")
     if emit_executable and plan is not None and plan.rdata_bytes and checkpoint is None:
@@ -538,6 +544,11 @@ def load_artifact(
                     "Artifact codegen descriptor does not match its built "
                     "library section."
                 )
+            from flagmega.codegen.cpp.package import verify_cpp_codegen_content
+            try:
+                verify_cpp_codegen_content(codegen, target=str(manifest.get("target")))
+            except (TypeError, ValueError) as error:
+                raise ArtifactError(str(error)) from error
     elif codegen is not None:
         raise ArtifactError("compiler_ir artifact cannot contain a codegen descriptor.")
     return manifest, module
@@ -565,6 +576,27 @@ def _verify_manifest_module_contract(manifest: Mapping[str, object], module: IRM
     target = manifest.get("target")
     if not isinstance(target, str) or not target:
         raise ArtifactError("Artifact target must be a non-empty string.")
+    if target == "cpu-aarch64":
+        metadata = manifest.get("metadata")
+        if not isinstance(metadata, Mapping):
+            raise ArtifactError("CPU Artifact requires final IR metadata.")
+        for key in ("execution_policy", "worker_count"):
+            if key in module.metadata and metadata.get(key) != module.metadata.get(key):
+                raise ArtifactError(f"CPU Artifact metadata {key} does not match final IR.")
+        codegen = manifest.get("codegen")
+        contract = codegen.get("cpu_execution") if isinstance(codegen, Mapping) else None
+        if isinstance(contract, Mapping):
+            policy = contract.get("execution_policy")
+            expected_policy = module.metadata.get("execution_policy", "emulated-grid/v1")  # legacy modules predate the worker default
+            if policy != expected_policy:
+                raise ArtifactError("CPU Artifact execution policy does not match final IR.")
+            worker_count = contract.get("worker_count", 0)
+            if worker_count != module.metadata.get("worker_count", 0):
+                raise ArtifactError("CPU Artifact worker_count does not match final IR.")
+            if contract.get("weight_quantization") != module.metadata.get("weight_quantization"):
+                raise ArtifactError(
+                    "CPU Artifact weight quantization does not match final IR."
+                )
     if manifest.get("abi") != module_abi(module):
         raise ArtifactError("Artifact runtime ABI does not match final IR functions and types.")
 

@@ -118,7 +118,7 @@ class _ExecutionDomains:
         import ast
         from pathlib import Path
         from flagmega.codegen.triton import kernel_call_renderers as renderers
-        from flagmega.codegen.triton.tir_package import _mesh_context, _kernel_source_event
+        from flagmega.codegen.triton.tir_package import _mesh_context, _kernel_source_event, module_template_target
 
         if event['kind'] not in {'tir.kernel_call', 'kernel_call'} or 'trace_execution_domain' in event:
             raise CodegenError('Nonuniform caller lacks a checked leaf execution-domain proof.')
@@ -132,7 +132,8 @@ class _ExecutionDomains:
         if helper is None:
             raise CodegenError('Nonuniform caller is not an eligible complete canonical NormStats owner.')
         fresh = next(c for c in renderers.prepare_kernel_calls(
-            self.bindings[function]['call_abi']['kernel_calls'], function_name=function)
+            self.bindings[function]['call_abi']['kernel_calls'], function_name=function,
+            platform=module_template_target(self.module)[0])
             if c['call'] == event['call'])
         checked = {'ordinal', 'call', 'symbol', 'family', 'variant', 'execution_kind', 'arguments', 'signature',
                    *renderers._norm_stats_call(raw)}

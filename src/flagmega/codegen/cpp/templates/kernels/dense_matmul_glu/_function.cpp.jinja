@@ -349,23 +349,19 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                 FTT_UNROLL
                 for (int dense_glu_stream = 0;
                      dense_glu_stream < {{ tdepth }}; ++dense_glu_stream) {
-{# Two elements per instruction; see `dot2_step` in ftt/primitive_ops.h. #}
-                    FTT_UNROLL
-                    for (int dense_glu_pair = 0;
-                         dense_glu_pair < {{ chunk // 2 }}; ++dense_glu_pair) {
-                        dense_glu_gate_step = ftt::dot2_step(
-                            dense_glu_weight_run[dense_glu_slot
-                                                     * {{ tdepth * 2 }}
-                                                 + dense_glu_stream * 2],
-                            dense_glu_source_run[dense_glu_stream],
-                            dense_glu_pair, dense_glu_gate_step);
-                        dense_glu_up_step = ftt::dot2_step(
-                            dense_glu_weight_run[dense_glu_slot
-                                                     * {{ tdepth * 2 }}
-                                                 + dense_glu_stream * 2 + 1],
-                            dense_glu_source_run[dense_glu_stream],
-                            dense_glu_pair, dense_glu_up_step);
-                    }
+{# One whole-run dot each; see `dot_run` in ftt/primitive_ops.h. #}
+                    dense_glu_gate_step = ftt::dot_run(
+                        dense_glu_weight_run[dense_glu_slot
+                                                 * {{ tdepth * 2 }}
+                                             + dense_glu_stream * 2],
+                        dense_glu_source_run[dense_glu_stream],
+                        dense_glu_gate_step);
+                    dense_glu_up_step = ftt::dot_run(
+                        dense_glu_weight_run[dense_glu_slot
+                                                 * {{ tdepth * 2 }}
+                                             + dense_glu_stream * 2 + 1],
+                        dense_glu_source_run[dense_glu_stream],
+                        dense_glu_up_step);
                 }
                 dense_glu_gate_partial[dense_glu_slot] += dense_glu_gate_step;
                 dense_glu_up_partial[dense_glu_slot] += dense_glu_up_step;
@@ -406,6 +402,126 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {# Physical-order payload walk over both projections; see the note in
    dense_matmul/_function.cpp.jinja. Gate and up share the payload slot, so
    each iteration issues two contiguous loads. #}
+{% set groups = (call.local_k_capacity // lane) %}
+{% set kg = streams if groups % streams == 0 else 1 %}
+{% set glu_batch = 4 %}
+{% set glu_batched = platform | default("") == "cpu" and lane > 1
+       and block_threads % lane == 0
+       and 2 * glu_batch * kg <= 48 %}
+{% if glu_batched %}
+{# Fold the whole payload walk into one rendezvous per V outputs: one
+   `lane_group_reduce_sum_v` carries the gate and up sums of all V slots
+   (layout [v][gate, up]). Each v accumulates its partials and folds them
+   in exactly the scalar order and the group member order is unchanged,
+   so the sums are bitwise identical; the walk is group-aligned
+   (`ftt_threads` is a multiple of `lane`), so slot validity and
+   `result_active` are uniform across the group and the padded tail
+   steps converge. #}
+    const ftt::dim_t dense_glu_payload_steps =
+        ({{ call.local_n_capacity }}LL * {{ lane }}LL + ftt_threads - 1)
+        / ftt_threads;
+    const ftt::dim_t dense_glu_k_in_lane = ftt_thread % {{ lane }}LL;
+    for (ftt::dim_t dense_glu_step = 0;
+         dense_glu_step < dense_glu_payload_steps;
+         dense_glu_step += {{ glu_batch }}LL) {
+        ftt::dim_t dense_glu_batch_payload[{{ glu_batch }}];
+        bool dense_glu_batch_live[{{ glu_batch }}] = {};
+        for (int dense_glu_v = 0; dense_glu_v < {{ glu_batch }};
+             ++dense_glu_v) {
+            dense_glu_batch_payload[dense_glu_v] =
+                ftt_thread + (dense_glu_step + dense_glu_v) * ftt_threads;
+            const ftt::dim_t dense_glu_local_n_offsets =
+                dense_glu_batch_payload[dense_glu_v] / {{ lane }}LL;
+            const ftt::dim_t dense_glu_global_n = {{ call.global_n | cppexpr }};
+            (void)dense_glu_global_n;
+            dense_glu_batch_live[dense_glu_v] =
+                dense_glu_batch_payload[dense_glu_v]
+                    < {{ call.local_n_capacity }}LL * {{ lane }}LL
+                && ({{ call.result_active | cppexpr }});
+        }
+        float dense_glu_gate_partial[{{ glu_batch }}][{{ kg }}] = {};
+        float dense_glu_up_partial[{{ glu_batch }}][{{ kg }}] = {};
+        for (int dense_glu_v = 0; dense_glu_v < {{ glu_batch }};
+             ++dense_glu_v) {
+            if (!dense_glu_batch_live[dense_glu_v]) {
+                continue;
+            }
+            const ftt::dim_t dense_glu_k_in_lane_v =
+                dense_glu_batch_payload[dense_glu_v] % {{ lane }}LL;
+            const ftt::dim_t dense_glu_local_n_offsets =
+                dense_glu_batch_payload[dense_glu_v] / {{ lane }}LL;
+            const ftt::dim_t dense_glu_global_n = {{ call.global_n | cppexpr }};
+            (void)dense_glu_global_n;
+            for (ftt::dim_t dense_glu_group_base = 0;
+                 dense_glu_group_base < {{ groups }}LL;
+                 dense_glu_group_base += {{ kg }}LL) {
+                FTT_UNROLL
+                for (ftt::dim_t dense_glu_stream = 0;
+                     dense_glu_stream < {{ kg }}LL; ++dense_glu_stream) {
+                    const ftt::dim_t dense_glu_local_k_offsets =
+                        (dense_glu_group_base + dense_glu_stream) * {{ lane }}LL
+                        + dense_glu_k_in_lane_v;
+                    const ftt::dim_t dense_glu_global_k = {{ call.global_k | cppexpr }};
+                    (void)dense_glu_global_k;
+{% if not call.k_predicate_redundant %}
+                    if (!({{ call.source_active | cppexpr }})) {
+                        continue;
+                    }
+{% endif %}
+                    const float dense_glu_source_value =
+                        ftt::to_float(ftt_source[{{ call.source_offset | cppexpr }}]);
+                    dense_glu_gate_partial[dense_glu_v][(int)dense_glu_stream] +=
+                        ftt::to_float(ftt_gate_weight[{{ call.gate_weight_offset | cppexpr }}])
+                        * dense_glu_source_value;
+                    dense_glu_up_partial[dense_glu_v][(int)dense_glu_stream] +=
+                        ftt::to_float(ftt_up_weight[{{ call.up_weight_offset | cppexpr }}])
+                        * dense_glu_source_value;
+                }
+            }
+        }
+        float dense_glu_batch_sum[{{ 2 * glu_batch }}] = {};
+        FTT_UNROLL
+        for (int dense_glu_v = 0; dense_glu_v < {{ glu_batch }};
+             ++dense_glu_v) {
+            FTT_UNROLL
+            for (int dense_glu_stream = 0; dense_glu_stream < {{ kg }};
+                 ++dense_glu_stream) {
+                dense_glu_batch_sum[2 * dense_glu_v] +=
+                    dense_glu_gate_partial[dense_glu_v][dense_glu_stream];
+                dense_glu_batch_sum[2 * dense_glu_v + 1] +=
+                    dense_glu_up_partial[dense_glu_v][dense_glu_stream];
+            }
+        }
+        ftt::arch::lane_group_reduce_sum_v<{{ lane }}, {{ 2 * glu_batch }}>(
+            dense_glu_batch_sum);
+        if (dense_glu_k_in_lane == 0) {
+            for (int dense_glu_v = 0; dense_glu_v < {{ glu_batch }};
+                 ++dense_glu_v) {
+                if (!dense_glu_batch_live[dense_glu_v]) {
+                    continue;
+                }
+                const ftt::dim_t dense_glu_local_n_offsets =
+                    dense_glu_batch_payload[dense_glu_v] / {{ lane }}LL;
+                const ftt::dim_t dense_glu_global_n = {{ call.global_n | cppexpr }};
+                (void)dense_glu_global_n;
+                const float dense_glu_gate =
+                    ftt::to_float(ftt::store_as(ftt_result,
+                        dense_glu_batch_sum[2 * dense_glu_v]));
+                const float dense_glu_up =
+                    ftt::to_float(ftt::store_as(ftt_result,
+                        dense_glu_batch_sum[2 * dense_glu_v + 1]));
+                float dense_glu_activated =
+                    dense_glu_gate * ftt::sigmoid(dense_glu_gate);
+{% if call.round_activation | default(true) %}
+                dense_glu_activated =
+                    ftt::to_float(ftt::store_as(ftt_result, dense_glu_activated));
+{% endif %}
+                ftt_result[{{ call.result_offset | cppexpr }}] =
+                    ftt::store_as(ftt_result, dense_glu_activated * dense_glu_up);
+            }
+        }
+    }
+{% else %}
     for (ftt::dim_t dense_glu_payload = ftt_thread;
          dense_glu_payload < {{ call.local_n_capacity }}LL * {{ lane }}LL;
          dense_glu_payload += ftt_threads) {
@@ -418,8 +534,6 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         if (!({{ call.result_active | cppexpr }})) {
             continue;
         }
-{% set groups = (call.local_k_capacity // lane) %}
-{% set kg = streams if groups % streams == 0 else 1 %}
         float dense_glu_gate_partial[{{ kg }}] = {};
         float dense_glu_up_partial[{{ kg }}] = {};
         for (ftt::dim_t dense_glu_group_base = 0;
@@ -465,6 +579,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         if (dense_glu_k_in_lane != 0) {
             continue;
         }
+{% endif %}
 {% else %}
 {{ entry.strided_loop("dense_glu_local_n_offsets", call.local_n_capacity) }} {
         const ftt::dim_t dense_glu_global_n = {{ call.global_n | cppexpr }};
@@ -533,9 +648,10 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         }
 {% endif %}
 {% endif %}
-{% if not (tiled and sme_stage) %}
+{% if not (tiled and sme_stage) and not (glu_batched | default(false)) %}
 {# The SME producer/consumer form writes its result inside its own branch,
-   where the accumulators and the owning-thread predicate live. #}
+   where the accumulators and the owning-thread predicate live; so does the
+   batched physical form above. #}
         const float dense_glu_gate =
             ftt::to_float(ftt::store_as(ftt_result, dense_glu_gate_sum));
         const float dense_glu_up =

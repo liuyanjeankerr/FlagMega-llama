@@ -55,6 +55,10 @@ from flagmega.ir.ops.nn.gated_delta_net import GatedDeltaNet
 from flagmega.ir.ops.nn.gdn_convolution import GatedDeltaNetConvolution
 from flagmega.ir.ops.nn.gdn_recurrent_core import GatedDeltaNetRecurrentCore
 from flagmega.ir.ops.nn.gdn_state_slice import GatedDeltaNetStateSlice
+from flagmega.ir.ops.nn.ple_convolution import PleConvolution
+from flagmega.ir.ops.nn.hc_gate_scale import HcGateScale
+from flagmega.ir.ops.nn.ple_gate import PleGate
+from flagmega.ir.ops.nn.ple_state_slice import PleStateSlice
 from flagmega.ir.ops.nn.greedy_sample import GreedySample
 from flagmega.ir.ops.nn.kda import KdaConvolution, KdaRecurrentCore
 from flagmega.ir.ops.nn.kda_gated_recurrent_core import KdaGatedRecurrentCore
@@ -62,6 +66,11 @@ from flagmega.ir.ops.nn.kda_gated_step import KdaGatedStep
 from flagmega.ir.ops.nn.kda_input_projection import KdaInputProjection
 from flagmega.ir.ops.nn.partitioned_linear import PartitionedLinear
 from flagmega.ir.ops.nn.partitioned_block_scaled_linear import PartitionedBlockScaledLinear
+from flagmega.ir.ops.nn.quantized_moe_decode import (
+    QuantizedMoeDecode,
+    QuantizedMoePackedSharedDecode,
+    QuantizedMoeSharedDecode,
+)
 from flagmega.ir.ops.nn.l2_normalization import L2Normalization
 from flagmega.ir.ops.nn.layer_norm import LayerNorm
 from flagmega.ir.ops.nn.matmul_glu import MatMulGlu
@@ -498,6 +507,44 @@ class _nn:
                                     metadata: Metadata = None) -> Node:
         """Select an aliased state layer using a runtime decoder argument."""
         return GatedDeltaNetStateSlice.construct(state, layer_id, name=name, metadata=metadata)
+
+    @staticmethod
+    @_op_function(PleStateSlice)
+    def ple_state_slice(state: Node, layer_id: Node, *, name: str | None = None,
+                        metadata: Metadata = None) -> Node:
+        """Select an aliased PLE history layer using a runtime decoder argument."""
+        return PleStateSlice.construct(state, layer_id, name=name, metadata=metadata)
+
+    @staticmethod
+    @_op_function(PleConvolution)
+    def ple_convolution(normalized: Node, state: Node, conv_weight: Node, *,
+                        conv_kernel_size: int, dilation: int = 1,
+                        name: str | None = None, metadata: Metadata = None) -> Node:
+        """Apply the stateful dilated depthwise convolution to normalized PLE values."""
+        return PleConvolution.construct(
+            normalized,
+            state,
+            conv_weight,
+            conv_kernel_size=conv_kernel_size,
+            dilation=dilation,
+            name=name,
+            metadata=metadata,
+        )
+
+    @staticmethod
+    @_op_function(PleGate)
+    def ple_gate(value: Node, *, floor_epsilon: float = 1e-6,
+                 name: str | None = None, metadata: Metadata = None) -> Node:
+        """Qwen4 PLE gate: sigmoid(sign(s) * sqrt(max(|s|, floor_epsilon)))."""
+        return PleGate.construct(value, floor_epsilon=floor_epsilon, name=name, metadata=metadata)
+
+    @staticmethod
+    @_op_function(HcGateScale)
+    def hc_gate_scale(inject: Node, value: Node, *, gate_multiplier: float = 2.0,
+                      name: str | None = None, metadata: Metadata = None) -> Node:
+        """Qwen4 hyper-connection gate scale: sigmoid, doubling, and the gated outer product."""
+        return HcGateScale.construct(inject, value, gate_multiplier=gate_multiplier,
+                                     name=name, metadata=metadata)
 
     @staticmethod
     @_op_function(Softmax)
@@ -940,6 +987,7 @@ class _nn:
         epsilon: float,
         use_mean: bool,
         round_before_scale: bool = False,
+        wider_parameters: bool = False,
         output_dtype: DType | str | None = None,
         input_dtype: DType | str | None = None,
         math_mode: str = "fast",
@@ -958,6 +1006,7 @@ class _nn:
             epsilon=epsilon,
             use_mean=use_mean,
             round_before_scale=round_before_scale,
+            wider_parameters=wider_parameters,
             output_dtype=output_dtype,
             input_dtype=input_dtype,
             math_mode=math_mode,
@@ -1228,6 +1277,134 @@ class _nn:
             up_clamp=up_clamp,
             activation_quantization=activation_quantization,
             native_compute_profile=native_compute_profile,
+            name=name,
+            metadata=metadata,
+        )
+
+    @staticmethod
+    @_op_function(QuantizedMoeDecode)
+    def quantized_moe_decode(
+        value: Node,
+        router_weight: Node,
+        gate_weight: Node,
+        up_weight: Node,
+        down_weight: Node,
+        *,
+        top_k: int,
+        activation: str = "silu",
+        gate_weight_encoding: str | None = None,
+        up_weight_encoding: str | None = None,
+        down_weight_encoding: str | None = None,
+        name: str | None = None,
+        metadata: Metadata = None,
+    ) -> Node:
+        """Fused softmax top-k routing over packed 3D GGUF expert banks."""
+
+        return QuantizedMoeDecode.construct(
+            value,
+            router_weight,
+            gate_weight,
+            up_weight,
+            down_weight,
+            top_k=top_k,
+            activation=activation,
+            gate_weight_encoding=gate_weight_encoding,
+            up_weight_encoding=up_weight_encoding,
+            down_weight_encoding=down_weight_encoding,
+            name=name,
+            metadata=metadata,
+        )
+
+    @staticmethod
+    @_op_function(QuantizedMoeSharedDecode)
+    def quantized_moe_shared_decode(
+        value: Node,
+        router_weight: Node,
+        gate_weight: Node,
+        up_weight: Node,
+        down_weight: Node,
+        shared_gate_weight: Node,
+        shared_up_weight: Node,
+        shared_down_weight: Node,
+        shared_gate_row: Node,
+        *,
+        top_k: int,
+        activation: str = "silu",
+        gate_weight_encoding: str | None = None,
+        up_weight_encoding: str | None = None,
+        down_weight_encoding: str | None = None,
+        shared_gate_weight_encoding: str | None = None,
+        shared_up_weight_encoding: str | None = None,
+        shared_down_weight_encoding: str | None = None,
+        name: str | None = None,
+        metadata: Metadata = None,
+    ) -> Node:
+        """Routed top-k experts plus the sigmoid-gated shared expert in one decode-1 op."""
+
+        return QuantizedMoeSharedDecode.construct(
+            value,
+            router_weight,
+            gate_weight,
+            up_weight,
+            down_weight,
+            shared_gate_weight,
+            shared_up_weight,
+            shared_down_weight,
+            shared_gate_row,
+            top_k=top_k,
+            activation=activation,
+            gate_weight_encoding=gate_weight_encoding,
+            up_weight_encoding=up_weight_encoding,
+            down_weight_encoding=down_weight_encoding,
+            shared_gate_weight_encoding=shared_gate_weight_encoding,
+            shared_up_weight_encoding=shared_up_weight_encoding,
+            shared_down_weight_encoding=shared_down_weight_encoding,
+            name=name,
+            metadata=metadata,
+        )
+
+    @staticmethod
+    @_op_function(QuantizedMoePackedSharedDecode)
+    def quantized_moe_packed_shared_decode(
+        value: Node,
+        router_weight: Node,
+        expert_bank: Node,
+        shared_gate_weight: Node,
+        shared_up_weight: Node,
+        shared_down_weight: Node,
+        shared_gate_row: Node,
+        *,
+        top_k: int,
+        intermediate_size: int,
+        activation: str = "silu",
+        gate_weight_encoding: str | None = None,
+        up_weight_encoding: str | None = None,
+        down_weight_encoding: str | None = None,
+        shared_gate_weight_encoding: str | None = None,
+        shared_up_weight_encoding: str | None = None,
+        shared_down_weight_encoding: str | None = None,
+        name: str | None = None,
+        metadata: Metadata = None,
+    ) -> Node:
+        """``quantized_moe_shared_decode`` over one per-expert packed bank."""
+
+        return QuantizedMoePackedSharedDecode.construct(
+            value,
+            router_weight,
+            expert_bank,
+            shared_gate_weight,
+            shared_up_weight,
+            shared_down_weight,
+            shared_gate_row,
+            top_k=top_k,
+            intermediate_size=intermediate_size,
+            activation=activation,
+            gate_weight_encoding=gate_weight_encoding,
+            up_weight_encoding=up_weight_encoding,
+            down_weight_encoding=down_weight_encoding,
+            shared_gate_weight_encoding=shared_gate_weight_encoding,
+            shared_up_weight_encoding=shared_up_weight_encoding,
+            shared_down_weight_encoding=shared_down_weight_encoding,
             name=name,
             metadata=metadata,
         )
@@ -1786,6 +1963,7 @@ class _nn:
         b_weight_encoding: str | None = None,
         a_weight_encoding: str | None = None,
         value_head_order: str = "grouped",
+        output_gate_mode: str = "silu",
         phase_plan: Mapping[str, object] | None = None,
         name: str | None = None,
         metadata: Metadata = None,
@@ -1817,6 +1995,7 @@ class _nn:
             b_weight_encoding=b_weight_encoding,
             a_weight_encoding=a_weight_encoding,
             value_head_order=value_head_order,
+            output_gate_mode=output_gate_mode,
             phase_plan=phase_plan,
             name=name,
             metadata=metadata,

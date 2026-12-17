@@ -17,8 +17,8 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         if (!({{ n_offsets }} < ({{ call.active_n | cppexpr }}))) continue;
         const auto *gate_row = reinterpret_cast<const unsigned char *>(ftt_gate) + ({{ call.weight_row_offset | cppexpr }});
         const auto *up_row = reinterpret_cast<const unsigned char *>(ftt_up) + ({{ call.up_weight_row_offset | cppexpr }});
-        const float gate = ftt::quantized::dot<ftt::quantized::encoding::{{ "iq4_xs" if call.weight_encoding == "IQ4_XS" else "q4_k" }}>(ftt_source, gate_row, {{ call.k }}LL);
-        const float up = ftt::quantized::dot<ftt::quantized::encoding::{{ "iq4_xs" if call.weight_encoding == "IQ4_XS" else "q4_k" }}>(ftt_source, up_row, {{ call.k }}LL);
+        const float gate = ftt::quantized::dot<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(ftt_source, gate_row, {{ call.k }}LL);
+        const float up = ftt::quantized::dot<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(ftt_source, up_row, {{ call.k }}LL);
         // Native fused GLU has no BF16 boundary between projection and SiLU.
         ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt::silu(gate) * up);
     }

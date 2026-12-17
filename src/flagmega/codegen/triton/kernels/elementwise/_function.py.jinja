@@ -52,6 +52,11 @@ def {{ call.symbol }}({{ call.signature }}):
             tl.div_rn(lhs_value.to(tl.float32), rhs_value.to(tl.float32)),
 {% elif call.variant == "sigmoid" %}
             tl.sigmoid(lhs_value.to(tl.float32)),
+{% elif call.variant == "ple_gate" %}
+            tl.sigmoid(
+                tl.sign(lhs_value.to(tl.float32))
+                * tl.sqrt(tl.maximum(tl.abs(lhs_value.to(tl.float32)), {{ call.floor_epsilon | default(1e-6) }}))
+            ),
 {% elif call.variant == "silu" %}
 {% if call.math_mode | default('fast') == "accurate" %}
             lhs_value.to(tl.float32) / (1.0 + libdevice.exp(-lhs_value.to(tl.float32))),

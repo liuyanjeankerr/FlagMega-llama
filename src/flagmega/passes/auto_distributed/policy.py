@@ -146,6 +146,9 @@ class FttDistributionPolicy:
                     "math.silu",
                     "math.reduce_sum",
                     "math.vectorized_unary",
+                    "nn.ple_gate",
+                    "nn.ple_convolution",
+                    "nn.ple_state_slice",
                     "nn.softmax",
                     "nn.kda_convolution",
                     "nn.kda_input_projection",
@@ -159,6 +162,9 @@ class FttDistributionPolicy:
                     "nn.dsa_paged_attention",
                     "nn.mla_projection",
                     "nn.staged_routing",
+                    "nn.quantized_moe_decode",
+                    "nn.quantized_moe_shared_decode",
+                    "nn.quantized_moe_packed_shared_decode",
                     "nn.delta_rule_coefficients",
                     "nn.delta_rule_log_prefix",
                     "nn.delta_rule_block_update",
@@ -190,6 +196,9 @@ class FttDistributionPolicy:
             # normalization and reject any non-broadcast operand in their own
             # inference, so replication is the only legal layout today.
             "nn.mhc_post",
+            # The qwen4 hyper-connection gate scale broadcasts both operands and
+            # writes a replicated output; splits are rejected in its own inference.
+            "nn.hc_gate_scale",
             "nn.mhc_pre",
             "nn.rotary_embedding",
             "nn.vectorized_rms_norm",

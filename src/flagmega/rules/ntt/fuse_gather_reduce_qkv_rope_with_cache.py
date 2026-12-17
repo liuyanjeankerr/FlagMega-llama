@@ -56,14 +56,17 @@ def _trace(node, module, removed, *, casts=False):
     return node
 
 
-def fuse_gather_reduce_qkv_rope_with_cache_rule():
+def fuse_gather_reduce_qkv_rope_with_cache_rule(*, allow_direct_linear=False):
+    def rewrite(match, module):
+        return _rewrite(match, module, allow_direct_linear=allow_direct_linear)
+
     return RewriteRule(
         "FuseGatherReduceQKVStatisticsRoPEWithCache",
-        F.nn.is_qkv_rope_with_cache(wildcard("qkv"), call_name="consumer"), _rewrite,
+        F.nn.is_qkv_rope_with_cache(wildcard("qkv"), call_name="consumer"), rewrite,
     )
 
 
-def _rewrite(match, module):
+def _rewrite(match, module, *, allow_direct_linear=False):
     consumer, qkv = match["consumer"], match["qkv"]
     if qkv.op != "builtin.tuple" or len(qkv.inputs) != 3:
         return consumer
@@ -92,13 +95,22 @@ def _rewrite(match, module):
     if len({value.inputs[0] for value in projections}) != 1:
         return consumer
     combine = module.node_map[projections[0].inputs[0]]
-    if combine.op not in {"ntt.packed_qkv_parallel_linear_combine", "distributed.boxing"}:
+    if combine.op == "ntt.packed_qkv_parallel_linear":
+        if not allow_direct_linear or any(
+            field.partial is not None
+            or any(extent != 1 for extent in field.placement.hierarchy)
+            for field in combine.type.fields
+        ):
+            return consumer
+        source = combine
+    elif combine.op in {"ntt.packed_qkv_parallel_linear_combine", "distributed.boxing"}:
+        removed.add(combine.id)
+        source = module.node_map[combine.inputs[0]]
+    else:
         return consumer
-    removed.add(combine.id)
     users = _users(module)
     if any(set(users[value]) - removed - {consumer.id} for value in removed):
         return consumer
-    source = module.node_map[combine.inputs[0]]
     inputs = (source, *(module.node_map[value] for value in consumer.inputs[1:10]))
     attrs = {**dict(consumer.attrs), "materialized_qkv_type": combine.type, "logical_qkv_type": qkv.type}
     try:

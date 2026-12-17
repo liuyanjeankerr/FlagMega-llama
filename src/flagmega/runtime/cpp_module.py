@@ -16,7 +16,7 @@ the C++ package's readonly device-layout contract after canonical rdata loading.
 from __future__ import annotations
 
 import ctypes
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Mapping
 
@@ -24,11 +24,24 @@ from flagmega.artifacts.manifest import resolve_artifact_path
 from flagmega.errors import ArtifactError, RuntimeContractError
 
 
+def _cuda_device_guard(torch, device):
+    """Enter a CUDA device context only for a CUDA device.
+
+    The CPU target reuses this adapter with a host device; its launch is a
+    plain library call and has no CUDA context to select.
+    """
+    if torch.device(device).type == "cuda":
+        return torch.cuda.device(device)
+    return nullcontext()
+
+
 class _CppPackageLibrary:
     """One loaded generated library and its validated C entry points."""
 
     def __init__(self, path: Path, *, expected_arguments: int, abi_version: int = 1,
-                 resource_admission: bool = False, operator_profile: Mapping | None = None) -> None:
+                 resource_admission: bool = False, operator_profile: Mapping | None = None,
+                 execution_contract: Mapping | None = None,
+                 worker_count: int | None = None) -> None:
         self.path = path
         try:
             self._library = ctypes.CDLL(str(path))
@@ -70,6 +83,68 @@ class _CppPackageLibrary:
             )
         self.argument_count = count
         self.abi_version = abi
+        self.execution_policy = None
+        self.worker_count = None
+        self.selected_worker_count = None
+        if execution_contract is not None:
+            expected_policy = str(execution_contract.get("execution_policy"))
+            expected_workers = int(execution_contract.get("worker_count", 0))
+            try:
+                policy_symbol = self._library.flagmega_execution_policy
+                worker_symbol = self._library.flagmega_worker_count
+            except AttributeError as error:
+                if expected_policy == "cpu-worker/v1":
+                    raise ArtifactError(
+                        f"CPU worker package {path} has no execution-policy exports; "
+                        "recompile the artifact."
+                    ) from error
+            else:
+                policy_symbol.restype = ctypes.c_char_p
+                policy_symbol.argtypes = []
+                worker_symbol.restype = ctypes.c_int
+                worker_symbol.argtypes = []
+                actual_policy = policy_symbol().decode("utf-8")
+                actual_workers = int(worker_symbol())
+                if actual_policy != expected_policy or actual_workers != expected_workers:
+                    raise ArtifactError(
+                        f"Generated C++ package {path} declares execution policy "
+                        f"{actual_policy!r} with {actual_workers} worker(s), but the "
+                        f"artifact requires {expected_policy!r} with {expected_workers}."
+                    )
+                self.execution_policy = actual_policy
+                self.worker_count = actual_workers
+                self.selected_worker_count = actual_workers
+                if worker_count is not None:
+                    if actual_policy != "cpu-worker/v1":
+                        raise ArtifactError("worker_count requires a cpu-worker/v1 Artifact.")
+                    if type(worker_count) is not int or not 1 <= worker_count <= actual_workers:
+                        raise ArtifactError(
+                            f"Runtime worker_count must be between 1 and the Artifact maximum "
+                            f"{actual_workers}."
+                        )
+                    try:
+                        setter = self._library.flagmega_set_worker_count
+                        selected = self._library.flagmega_selected_worker_count
+                    except AttributeError as error:
+                        raise ArtifactError(
+                            "This CPU worker Artifact has no runtime worker configuration; "
+                            "recompile it with the current backend."
+                        ) from error
+                    setter.restype = selected.restype = ctypes.c_int
+                    setter.argtypes = [ctypes.c_int]
+                    selected.argtypes = []
+                    if int(setter(worker_count)) != 0:
+                        raise ArtifactError("The generated library rejected runtime worker_count.")
+                    self.selected_worker_count = int(selected())
+                    if self.selected_worker_count != worker_count:
+                        raise ArtifactError("The generated library selected a different worker_count.")
+        elif worker_count is not None:
+            raise ArtifactError("worker_count requires a CPU Artifact execution contract.")
+        self.weight_quantization = None
+        if execution_contract is not None:
+            self.weight_quantization = self._read_weight_quantization(
+                execution_contract.get("weight_quantization")
+            )
         self._resource_info = None
         if resource_admission:
             try:
@@ -103,6 +178,33 @@ class _CppPackageLibrary:
                 try: entry=getattr(self._library,name)
                 except AttributeError as error: raise ArtifactError('Missing normal diagnostic export '+name) from error
                 entry.argtypes=types;entry.restype=ctypes.c_int
+
+    def _read_weight_quantization(self, expected) -> str | None:
+        """Confirm the DSO itself decodes the weights the contract declares.
+
+        Nothing is asked of a BF16 package, so an artifact built before this
+        export existed still loads. An int8 artifact must say so: its packed
+        bytes are not BF16, and a BF16 kernel reading them would produce
+        plausible garbage rather than an error.
+        """
+        if expected is None:
+            return None
+        try:
+            symbol = self._library.flagmega_weight_quantization
+        except AttributeError as error:
+            raise ArtifactError(
+                f"Generated C++ package {self.path} does not declare its weight "
+                "quantization; recompile the artifact."
+            ) from error
+        symbol.restype = ctypes.c_char_p
+        symbol.argtypes = []
+        actual = symbol().decode("utf-8")
+        if actual != expected:
+            raise ArtifactError(
+                f"Generated C++ package {self.path} stores weights as {actual!r}, "
+                f"but the artifact requires {expected!r}."
+            )
+        return actual
 
     def profile_device_identity(self):
         uuid=(ctypes.c_ubyte*16)();values=(ctypes.c_int*5)()
@@ -188,6 +290,14 @@ def _cpp_program_stream(torch, device, stream):
 class _CppLaunchMixin:
     """Replace Triton JIT prepare/launch with the generated library's."""
 
+    def load(self, device: str = "cuda:0", *, shared_rdata=None, worker_count=None):
+        if worker_count is not None:
+            self._requested_worker_count = worker_count
+        result = super().load(device, shared_rdata=shared_rdata)
+        if worker_count is not None:
+            self._cpp_library()
+        return result
+
     def _load_rdata(self, torch, device: str, expected_nbytes: int, *, shared_rdata=None):
         pool = super()._load_rdata(torch, device, expected_nbytes, shared_rdata=shared_rdata)
         contract = self.codegen.get("readonly_device_layout")
@@ -221,6 +331,8 @@ class _CppLaunchMixin:
                 abi_version=int(self.codegen.get("launch_abi_version", 1)),
                 resource_admission=self.codegen.get("launch_admission") == "cuda-occupancy-cooperative/v1",
                 operator_profile=self.codegen.get("operator_profile"),
+                execution_contract=self.codegen.get("cpu_execution"),
+                worker_count=getattr(self, "_requested_worker_count", None),
             )
             self._library_handle = library
         return library
@@ -237,7 +349,7 @@ class _CppLaunchMixin:
         self._require_loaded()
         self._validate_external_arguments(external_arguments)
         import torch
-        with torch.cuda.device(self._device):
+        with _cuda_device_guard(torch, self._device):
             self._cpp_resource_report = self._cpp_library().validate_resources()
             contract = self.codegen.get("launch_scratch")
             if contract is not None and getattr(self, "_cpp_scratch", None) is None:
@@ -315,7 +427,11 @@ class _CppLaunchMixin:
         if stream is None:
             import torch
 
-            stream = torch.cuda.current_stream(self._device).cuda_stream
+            if torch.device(self._device).type == "cuda":
+                stream = torch.cuda.current_stream(self._device).cuda_stream
+            else:
+                # The CPU target's launch ignores the stream handle entirely.
+                stream = 0
         else:
             stream = getattr(stream, "cuda_stream", stream)
         scratch = getattr(self, "_cpp_scratch", None)
@@ -326,7 +442,7 @@ class _CppLaunchMixin:
                                            "prepare another runtime instance for a different or concurrent stream.")
             self._cpp_scratch_stream = int(stream)
         import torch
-        with torch.cuda.device(self._device):
+        with _cuda_device_guard(torch, self._device):
             self._cpp_library().launch(
                 tuple(_device_pointer(value) for value in (*external_arguments, *pool_arguments)),
                 int(stream), scratch=0 if scratch is None else _device_pointer(scratch),

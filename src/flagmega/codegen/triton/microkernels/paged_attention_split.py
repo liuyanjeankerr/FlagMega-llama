@@ -220,7 +220,7 @@ def _validate_contract(operation: str, attrs: Mapping[str, object]) -> None:
         raise CodegenError(
             f"Semantic op {operation!r} requires a non-negative split_hierarchy_axis."
         )
-    _positive_int(attrs, "split_count", operation, minimum=2)
+    _positive_int(attrs, "split_count", operation)
     if operation in {'ftt.paged_attention_partial', 'ntt.paged_attention_partial'}:
         scale = attrs.get("scale")
         if isinstance(scale, bool) or not isinstance(scale, Real) or scale <= 0:

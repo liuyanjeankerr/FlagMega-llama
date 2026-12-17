@@ -42,7 +42,16 @@ class VectorizeNormApply:
         axis = normalize_axis(int(node.attrs["axis"]), value.rank)
         vector_axis = value.rank - 1
         parameter_axis = vector_axis - axis
-        if parameter_axis < 0 or scale.rank <= parameter_axis or bias.rank <= parameter_axis:
+        # wider_parameters (opt-in): end-aligned parameters may cover axes before the
+        # normalized suffix, so each operand packs its own final axis, which is the one
+        # sharing coordinates with vector_axis. Without the opt-in, parameters must match
+        # the suffix rank and pack on the single parameter_axis exactly as before.
+        wider = bool(node.attrs.get("wider_parameters"))
+        scale_axis = scale.rank - 1 if wider else parameter_axis
+        bias_axis = bias.rank - 1 if wider else parameter_axis
+        if parameter_axis < 0 or scale_axis < 0 or bias_axis < 0:
+            return ()
+        if not wider and (scale.rank != parameter_axis + 1 or bias.rank != parameter_axis + 1):
             return ()
         lane = self.lane_bytes // value.dtype.itemsize
         # Lanes describe the same logical suffix coordinates, not equal byte
@@ -51,8 +60,8 @@ class VectorizeNormApply:
         if lane <= 1:
             return ()
         value_pads = padding_for(value, (vector_axis, ), (lane, ))
-        scale_pads = padding_for(scale, (parameter_axis, ), (lane, ))
-        bias_pads = padding_for(bias, (parameter_axis, ), (lane, ))
+        scale_pads = padding_for(scale, (scale_axis, ), (lane, ))
+        bias_pads = padding_for(bias, (bias_axis, ), (lane, ))
         if value_pads is None or scale_pads is None or bias_pads is None:
             return ()
         if any(value_pads[index] for index in range(axis, value.rank)):
@@ -66,7 +75,8 @@ class VectorizeNormApply:
             (lane, ),
             {
                 "value_axis": vector_axis,
-                "parameter_axis": parameter_axis,
+                "scale_axis": scale_axis,
+                "bias_axis": bias_axis,
                 "lane": lane,
                 "vector_bytes": self.lane_bytes,
             },
@@ -81,7 +91,8 @@ class VectorizeNormApply:
     def rewrite(self, node: Node, module: IRModule, candidate: VectorizeCandidate) -> RewriteResult:
         value_axes = candidate.axes
         lanes = candidate.lanes
-        parameter_axes = (int(candidate.parameters["parameter_axis"]), ) * len(lanes)
+        scale_axes = (int(candidate.parameters["scale_axis"]), ) * len(lanes)
+        bias_axes = (int(candidate.parameters["bias_axis"]), ) * len(lanes)
         prefix: list[Node] = []
         value_helpers, value = prepare_packed_input(
             module.node_map[node.inputs[0]],
@@ -94,7 +105,7 @@ class VectorizeNormApply:
         prefix.extend(value_helpers)
         scale_helpers, scale = prepare_packed_input(
             module.node_map[node.inputs[2]],
-            axes=parameter_axes,
+            axes=scale_axes,
             lanes=lanes,
             root_id=node.id,
             input_index=2,
@@ -103,7 +114,7 @@ class VectorizeNormApply:
         prefix.extend(scale_helpers)
         bias_helpers, bias = prepare_packed_input(
             module.node_map[node.inputs[3]],
-            axes=parameter_axes,
+            axes=bias_axes,
             lanes=lanes,
             root_id=node.id,
             input_index=3,
