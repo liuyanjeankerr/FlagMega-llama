@@ -1,0 +1,59 @@
+// flagmega-kernel: dense_matmul/packed_k_major_gemv platform=cpu_worker
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "dense_matmul" and call.variant == "packed_k_major_gemv" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates(worker=true) }}
+{{ entry.worker_identity() }}
+    auto *const ftt_source = {{ call.source | cppexpr }};
+    auto *const ftt_weight = {{ call.weight | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+{% if call.local_m_capacity != 1 %}
+{% call entry.packed_gemv_multi("dense", "dense_local_n_offsets", "dense_local_k_offsets",
+                          "dense_local_m", call.local_m_capacity,
+                          "dense_global_n", call.global_n,
+                          "dense_global_k", call.global_k, call.local_n_capacity,
+                          call.local_k_capacity, call.weight_k_lane,
+                          call.result_active, call.source_active,
+                          call.k_predicate_redundant, call.source_offset,
+                          [dict(weight="ftt_weight", offset=call.weight_offset,
+                                quantization=call.weight_quantization | default(none),
+                                scale_offset=call.weight_int8_scale_byte_offset | default(0),
+                                scale_row="dense_global_n")]) %}
+        for (int dense_i = 0; dense_i < 4; ++dense_i) {
+            if (!((dense_row_mask >> dense_i) & 1u)) {
+                continue;
+            }
+            const ftt::dim_t dense_local_n_offsets = dense_row + dense_i;
+            const ftt::dim_t dense_global_n = {{ call.global_n | cppexpr }};
+            (void)dense_global_n;
+            ftt_result[{{ call.result_offset | cppexpr }}] =
+                ftt::store_as(ftt_result, dense_sums0[dense_i]);
+        }
+{% endcall %}
+{% else %}
+{% call entry.packed_rows("dense", "dense_local_n_offsets", "dense_local_k_offsets",
+                          "dense_global_n", call.global_n,
+                          "dense_global_k", call.global_k, call.local_n_capacity,
+                          call.local_k_capacity, call.weight_k_lane,
+                          call.result_active, call.source_active,
+                          call.k_predicate_redundant, call.source_offset,
+                          [dict(weight="ftt_weight", offset=call.weight_offset,
+                                quantization=call.weight_quantization | default(none),
+                                scale_offset=call.weight_int8_scale_byte_offset | default(0),
+                                scale_row="dense_global_n")]) %}
+        for (int dense_i = 0; dense_i < 4; ++dense_i) {
+            if (!((dense_row_mask >> dense_i) & 1u)) {
+                continue;
+            }
+            const ftt::dim_t dense_local_n_offsets = dense_row + dense_i;
+            const ftt::dim_t dense_global_n = {{ call.global_n | cppexpr }};
+            (void)dense_global_n;
+            ftt_result[{{ call.result_offset | cppexpr }}] =
+                ftt::store_as(ftt_result, dense_sums0[dense_i]);
+        }
+{% endcall %}
+{% endif %}
+}
+{% endif %}
+{% endfor %}

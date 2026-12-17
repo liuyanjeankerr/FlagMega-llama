@@ -1,0 +1,44 @@
+# flagmega-kernel: ple_convolution/persistent
+@triton.jit
+def _flagmega_ple_convolution_local_tile(
+    normalized, destination, ple_state, conv_weight,
+    source_offsets, result_offsets, weight_offsets, state_bases, active,
+    HISTORY: tl.constexpr, KERNEL: tl.constexpr, DILATION: tl.constexpr,
+    STATE_STRIDE: tl.constexpr, WEIGHT_KERNEL_STRIDE: tl.constexpr,
+):
+    """Convolve one owner-local channel tile over the dilated PLE history."""
+    current = tl.load(normalized + source_offsets, mask=active, other=0.0).to(tl.float32)
+    accumulator = tl.zeros(current.shape, tl.float32)
+    for tap in tl.static_range(0, KERNEL):
+        coefficient = tl.load(
+            conv_weight + weight_offsets + tap * WEIGHT_KERNEL_STRIDE,
+            mask=active,
+            other=0.0,
+        ).to(tl.float32)
+        if tap + 1 == KERNEL:
+            accumulator = tl.fma(current, coefficient, accumulator)
+        else:
+            old = tl.load(
+                ple_state + state_bases + (tap * DILATION) * STATE_STRIDE,
+                mask=active,
+                other=0.0,
+            ).to(tl.float32)
+            accumulator = tl.fma(old, coefficient, accumulator)
+    for history_index in tl.static_range(0, HISTORY - 1):
+        shifted = tl.load(
+            ple_state + state_bases + (history_index + 1) * STATE_STRIDE,
+            mask=active,
+            other=0.0,
+        )
+        tl.store(ple_state + state_bases + history_index * STATE_STRIDE, shifted, mask=active)
+    tl.store(ple_state + state_bases + (HISTORY - 1) * STATE_STRIDE, current, mask=active)
+    tl.store(
+        destination + result_offsets,
+        _flagmega_silu(accumulator).to(destination.dtype.element_ty),
+        mask=active,
+    )
+
+
+{% if render_calls is defined %}
+{% include "kernels/ple_convolution/_function.py.jinja" %}
+{% endif %}

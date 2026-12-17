@@ -1,0 +1,29 @@
+// flagmega-kernel: pad/local platform=cpu_worker
+{# The generic form shares `kernels/tensor_transform/_function.cpp.jinja`; the
+   worker form re-states that body with the team's worker identity. #}
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "pad" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates(worker=true) }}
+{{ entry.worker_identity() }}
+{{ entry.strided_loop("offsets", call.capacity) }} {
+        if (!({{ call.active | cppexpr }})) {
+            continue;
+        }
+{# An out-of-range source index contributes the pad value instead of a load,
+   matching the Triton form's `mask & input_active, other=pad_value`. #}
+        auto *const ftt_source = {{ call.source | cppexpr }};
+        auto *const ftt_result = {{ call.result | cppexpr }};
+        const float ftt_value =
+            ({{ call.input_active | cppexpr }})
+                ? ftt::to_float(ftt_source[{{ call.source_offset | cppexpr }}])
+                : {{ call.pad_value | cppfloat }};
+        ftt_result[{{ call.result_offset | cppexpr }}] =
+            ftt::store_as(ftt_result, ftt_value);
+    }
+}
+
+
+{% endif %}
+{% endfor %}

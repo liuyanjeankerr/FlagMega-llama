@@ -1,0 +1,103 @@
+// flagmega-kernel: embedding/decode platform=cpu_worker
+#include <ftt/quantized_ops.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "embedding" and call.variant == "decode" %}
+{% set gf = call.global_feature | cppexpr %}
+{% set wro = call.native_weight_row_offset | cppexpr %}
+{% set quant = call.weight_encoding in ("IQ4_XS", "Q4_K", "Q4_0", "Q4_1", "Q6_K") %}
+{% set chunked = quant and (gf | trim == "local_offsets") and ("local_offsets" not in wro)
+                   and call.local_capacity % 32 == 0 and not (cpp_task_loop | default(false)) %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates(worker=true) }}
+{{ entry.worker_identity() }}
+    auto *const ftt_indices = {{ call.indices | cppexpr }};
+    auto *const ftt_weight = {{ call.weight | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+{% if chunked %}
+    // Chunk-partitioned form: a worker owns whole 32-element packed blocks, flattened across
+    // the rows, and decodes each block once with the vector decoder (per element bit-identical
+    // to the scalar decode). The per-element guards, values and stores are the strided form's;
+    // only the worker that computes an element changes.
+    constexpr ftt::dim_t ftt_emb_chunks_per_row = {{ call.local_capacity }}LL / 32;
+    for (ftt::dim_t ftt_emb_chunk = ftt_thread; ftt_emb_chunk < {{ call.rows }}LL * ftt_emb_chunks_per_row;
+         ftt_emb_chunk += ftt_threads) {
+        const ftt::dim_t embedding_row = ftt_emb_chunk / ftt_emb_chunks_per_row;
+        if (!({{ call.row_active | cppexpr }})) continue;
+{% if call.prefetch_distance is defined and call.prefetch_distance and call.weight_encoding in ("IQ4_XS", "Q4_K", "Q4_0", "Q4_1", "Q6_K") %}
+        if (ftt_emb_chunk % ftt_emb_chunks_per_row == 0) {
+            const ftt::dim_t pf_row = embedding_row + {{ call.prefetch_distance }}LL;
+            if (pf_row < {{ call.rows }}LL && ({{ call.prefetch_row_active | cppexpr }})) {
+                const ftt::dim_t pf_token_id = static_cast<ftt::dim_t>(ftt_indices[{{ call.prefetch_indices_offset | cppexpr }}]);
+                if (pf_token_id >= 0 && pf_token_id < {{ call.vocab_size }}LL && pf_token_id != {{ call.padding_idx }}LL) {
+                    __builtin_prefetch(reinterpret_cast<const unsigned char *>(ftt_weight)
+                        + ({{ call.prefetch_row_offset | cppexpr }}), 0, 1);
+                }
+            }
+        }
+{% endif %}
+        const ftt::dim_t token_id = static_cast<ftt::dim_t>(ftt_indices[{{ call.indices_offset | cppexpr }}]);
+        if (token_id < 0 || token_id >= {{ call.vocab_size }}LL) {
+            __builtin_trap();
+        }
+        const ftt::dim_t local_offsets_base = (ftt_emb_chunk % ftt_emb_chunks_per_row) * 32;
+        float ftt_emb_values[32];
+        if (token_id != {{ call.padding_idx }}LL) {
+            const auto *row = reinterpret_cast<const unsigned char *>(ftt_weight)
+                + ({{ call.native_weight_row_offset | cppexpr }});
+            ftt::quantized::decode_block<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+                row, local_offsets_base, ftt_emb_values);
+        }
+        for (int ftt_emb_i = 0; ftt_emb_i < 32; ++ftt_emb_i) {
+            const ftt::dim_t local_offsets = local_offsets_base + ftt_emb_i;
+            if (!(local_offsets < ({{ call.active | cppexpr }}))) continue;
+            float value = 0.0f;
+            if (token_id != {{ call.padding_idx }}LL) {
+                value = ftt_emb_values[ftt_emb_i];
+            }
+            if ({{ call.writer_active | cppexpr }}) {
+                ftt_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_result, value);
+            }
+        }
+    }
+{% else %}
+    for (ftt::dim_t embedding_row = 0; embedding_row < {{ call.rows }}LL; ++embedding_row) {
+        if (!({{ call.row_active | cppexpr }})) continue;
+{% if call.prefetch_distance is defined and call.prefetch_distance and call.weight_encoding in ("IQ4_XS", "Q4_K", "Q4_0", "Q4_1", "Q6_K") %}
+        {
+            const ftt::dim_t pf_row = embedding_row + {{ call.prefetch_distance }}LL;
+            if (pf_row < {{ call.rows }}LL && ({{ call.prefetch_row_active | cppexpr }})) {
+                const ftt::dim_t pf_token_id = static_cast<ftt::dim_t>(ftt_indices[{{ call.prefetch_indices_offset | cppexpr }}]);
+                if (pf_token_id >= 0 && pf_token_id < {{ call.vocab_size }}LL && pf_token_id != {{ call.padding_idx }}LL) {
+                    __builtin_prefetch(reinterpret_cast<const unsigned char *>(ftt_weight)
+                        + ({{ call.prefetch_row_offset | cppexpr }}), 0, 1);
+                }
+            }
+        }
+{% endif %}
+        const ftt::dim_t token_id = static_cast<ftt::dim_t>(ftt_indices[{{ call.indices_offset | cppexpr }}]);
+        if (token_id < 0 || token_id >= {{ call.vocab_size }}LL) {
+            __builtin_trap();
+        }
+{{ entry.strided_loop("local_offsets", call.local_capacity) }} {
+            if (!(local_offsets < ({{ call.active | cppexpr }}))) continue;
+            float value = 0.0f;
+            if (token_id != {{ call.padding_idx }}LL) {
+{% if call.weight_encoding in ("IQ4_XS", "Q4_K", "Q4_0", "Q4_1", "Q6_K") %}
+                const auto *row = reinterpret_cast<const unsigned char *>(ftt_weight)
+                    + ({{ call.native_weight_row_offset | cppexpr }});
+                value = ftt::quantized::decode<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+                    row, {{ call.global_feature | cppexpr }});
+{% else %}
+                value = ftt::to_float(ftt_weight[{{ call.weight_offset | cppexpr }}]);
+{% endif %}
+            }
+            if ({{ call.writer_active | cppexpr }}) {
+                ftt_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_result, value);
+            }
+        }
+    }
+{% endif %}
+}
+{% endif %}
+{% endfor %}

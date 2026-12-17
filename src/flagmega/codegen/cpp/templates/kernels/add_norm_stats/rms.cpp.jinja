@@ -1,0 +1,91 @@
+// flagmega-kernel: add_norm_stats/rms platform=generic
+{# Add the residual, publish the rounded value and its RMS statistic -- a
+   two-phase kernel split by a grid barrier, because every participating
+   CTA's statistic partial must be published before the finalize can reduce
+   them. `entry.phase_schedule` emits the wrapper that separates them, exactly
+   as the Triton template does.
+
+   The rounding sequence matches the Triton form: the fp32 add is rounded to
+   the output dtype, and that stored value -- not the fp32 sum -- is what the
+   statistic squares. Each block owner strides its TILE-sized slices of every
+   row's NORM_SIZE suffix; the CTA's threads additionally split each slice. #}
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% if render_calls is defined %}
+{% for call in render_calls %}
+{% if call.family == "add_norm_stats" and call.variant == "rms" %}
+static FTT_DEVICE void {{ call.symbol }}__partials({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+{% if platform == "cpu" %}
+    auto *const ftt_add_square_partial = ftt::arch::cpu_shared<float, {{ warps }}>();
+{% else %}
+    __shared__ float ftt_add_square_partial[{{ warps }}];
+{% endif %}
+    const ftt::dim_t ftt_add_rows = {{ call.elements }}LL / {{ call.norm_size }}LL;
+    auto *const ftt_source = {{ call.source | cppexpr }};
+    auto *const ftt_residual = {{ call.residual | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+    auto *const ftt_partials = {{ call.partials | cppexpr }};
+    for (ftt::dim_t add_norm_row = 0; add_norm_row < ftt_add_rows; ++add_norm_row) {
+        float add_norm_square_sum = 0.0f;
+        if ({{ call.participant_active | cppexpr }}) {
+            const ftt::dim_t add_norm_base = add_norm_row * {{ call.norm_size }}LL;
+            for (ftt::dim_t add_norm_lane =
+                     ({{ call.owner_index | cppexpr }}) * {{ call.tile }}LL + ftt_thread;
+                 add_norm_lane < {{ call.norm_size }}LL;
+                 add_norm_lane += {{ call.owner_count }}LL * {{ call.tile }}LL) {
+                const float add_norm_sum =
+                    ftt::to_float(ftt_source[add_norm_base + add_norm_lane])
+                    + ftt::to_float(ftt_residual[add_norm_base + add_norm_lane]);
+                const auto add_norm_value = ftt::store_as(ftt_result, add_norm_sum);
+                ftt_result[add_norm_base + add_norm_lane] = add_norm_value;
+                const float add_norm_value_fp32 = ftt::to_float(add_norm_value);
+                add_norm_square_sum += add_norm_value_fp32 * add_norm_value_fp32;
+            }
+        }
+        add_norm_square_sum = ftt::arch::warp_reduce_sum(add_norm_square_sum);
+        if ((ftt_thread % {{ warp_size }}LL) == 0) {
+            ftt_add_square_partial[ftt_thread / {{ warp_size }}LL] = add_norm_square_sum;
+        }
+        ftt::arch::cta_sync();
+        if (ftt_thread == 0) {
+            for (ftt::dim_t add_norm_warp = 1;
+                 add_norm_warp < (ftt_threads / {{ warp_size }}LL); ++add_norm_warp) {
+                add_norm_square_sum += ftt_add_square_partial[add_norm_warp];
+            }
+            ftt_partials[add_norm_row * {{ call.owner_count }}LL
+                         + ({{ call.owner_index | cppexpr }})] = add_norm_square_sum;
+        }
+        ftt::arch::cta_sync();
+    }
+}
+
+
+static FTT_DEVICE void {{ call.symbol }}__finalize({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    if (({{ call.owner_index | cppexpr }}) == 0) {
+        auto *const ftt_partials = {{ call.partials | cppexpr }};
+        auto *const ftt_stats = {{ call.stats | cppexpr }};
+        const ftt::dim_t ftt_add_rows = {{ call.elements }}LL / {{ call.norm_size }}LL;
+        for (ftt::dim_t add_norm_row = 0; add_norm_row < ftt_add_rows; ++add_norm_row) {
+            if (ftt_thread == 0) {
+                float add_norm_total = 0.0f;
+                for (ftt::dim_t add_norm_owner = 0;
+                     add_norm_owner < {{ call.owner_count }}LL; ++add_norm_owner) {
+                    add_norm_total += ftt_partials[
+                        add_norm_row * {{ call.owner_count }}LL + add_norm_owner];
+                }
+                ftt_stats[add_norm_row] = ftt::store_as(ftt_stats, add_norm_total);
+            }
+        }
+    }
+}
+
+
+{{ entry.phase_schedule(call, ("partials", "finalize")) }}
+
+
+{% endif %}
+{% endfor %}
+{% endif %}

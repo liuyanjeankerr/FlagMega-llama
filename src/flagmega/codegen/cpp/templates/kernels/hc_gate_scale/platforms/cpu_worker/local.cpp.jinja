@@ -1,0 +1,32 @@
+// flagmega-kernel: hc_gate_scale/local platform=cpu_worker
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "hc_gate_scale" and call.variant == "local" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates(worker=true) }}
+{{ entry.worker_identity() }}
+{{ entry.strided_loop("hc_gate_scale_offsets", call.local_capacity) }} {
+        if (!({{ call.active | cppexpr }})) {
+            continue;
+        }
+        auto *const ftt_gate = {{ call.inject | cppexpr }};
+        auto *const ftt_value = {{ call.value | cppexpr }};
+        auto *const ftt_result = {{ call.result | cppexpr }};
+        const float gate_value =
+            ftt::to_float(ftt_gate[{{ call.inject_offset | cppexpr }}]);
+        const float value_value =
+            ftt::to_float(ftt_value[{{ call.value_offset | cppexpr }}]);
+        // The three store_as roundings reproduce the explicit sigmoid ->
+        // doubling -> outer-multiply chain bit for bit.
+        const float sigmoid_value = ftt::to_float(
+            ftt::store_as(ftt_gate, ftt::sigmoid(gate_value)));
+        const float gate_rounded = ftt::to_float(
+            ftt::store_as(ftt_gate, sigmoid_value * {{ call.gate_multiplier }}f));
+        const float product = gate_rounded * value_value;
+        if ({{ call.writer_active | default('true') | cppexpr }}) {
+            ftt_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_result, product);
+        }
+    }
+}
+{% endif %}
+{% endfor %}
