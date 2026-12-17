@@ -25,6 +25,10 @@ from flagmega.ir.ops.nn.kda_gated_step import KdaGatedStep
 from flagmega.ir.ops.nn.kda_input_projection import KdaInputProjection
 from flagmega.ir.ops.nn.partitioned_linear import PartitionedLinear
 from flagmega.ir.ops.nn.partitioned_block_scaled_linear import PartitionedBlockScaledLinear
+from flagmega.ir.ops.nn.ple_convolution import PleConvolution
+from flagmega.ir.ops.nn.hc_gate_scale import HcGateScale
+from flagmega.ir.ops.nn.ple_gate import PleGate
+from flagmega.ir.ops.nn.ple_state_slice import PleStateSlice
 from flagmega.ir.ops.nn.l2_normalization import L2Normalization
 from flagmega.ir.ops.nn.layer_norm import LayerNorm
 from flagmega.ir.ops.nn.matmul_glu import MatMulGlu
@@ -38,6 +42,11 @@ from flagmega.ir.ops.nn.packed_matmul_glu import PackedMatMulGlu
 from flagmega.ir.ops.nn.packed_qwen3_paged_attention import PackedQwen3PagedAttention
 from flagmega.ir.ops.nn.paged_attention import PagedAttention
 from flagmega.ir.ops.nn.partitioned_sparse_experts_down import PartitionedSparseExpertsDown
+from flagmega.ir.ops.nn.quantized_moe_decode import (
+    QuantizedMoeDecode,
+    QuantizedMoePackedSharedDecode,
+    QuantizedMoeSharedDecode,
+)
 from flagmega.ir.ops.nn.qkv_parallel_linear import QKVParallelLinear
 from flagmega.ir.ops.nn.qkv_rope_with_cache import QKVRoPEWithCache
 from flagmega.ir.ops.nn.qwen3_paged_attention import Qwen3PagedAttention
@@ -93,7 +102,14 @@ __all__ = [
     "PackedMatMulGlu",
     "PackedDenseMatMulGlu",
     "PackedQwen3PagedAttention",
+    "QuantizedMoeDecode",
+    "QuantizedMoePackedSharedDecode",
+    "QuantizedMoeSharedDecode",
     "PagedAttention",
+    "PleConvolution",
+    "HcGateScale",
+    "PleGate",
+    "PleStateSlice",
     "RoPE",
     "RotaryEmbedding",
     "UpdatePagedAttentionKVCache",

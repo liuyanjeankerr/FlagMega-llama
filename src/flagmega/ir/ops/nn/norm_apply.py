@@ -53,6 +53,10 @@ class NormApply(OpDefinition):
     ``ggml_f32_v1`` consumes F32 mean-square statistics, not additive sums.
     It uses F32 sqrt, reciprocal, numerator and weight products in that order.
     Zero bias is an identity without another addition, preserving signed zero.
+
+    ``wider_parameters`` (opt-in, default False) lets scale/bias cover axes before
+    the normalized suffix, aligned to the end of the value shape with unit-dim
+    broadcasting; without it parameters must match the suffix rank exactly.
     """
     value = input_parameter(is_tensor(), name="input")
     stats = input_parameter(is_tensor())
@@ -62,6 +66,7 @@ class NormApply(OpDefinition):
     epsilon = attribute_parameter()
     use_mean = attribute_parameter()
     round_before_scale = attribute_parameter(default=False)
+    wider_parameters = attribute_parameter(default=False)
     output_dtype = attribute_parameter(default=None)
     input_dtype = attribute_parameter(default=None)
     math_mode = attribute_parameter(default="fast")
@@ -80,6 +85,8 @@ class NormApply(OpDefinition):
             raise IRSchemaError("NormApply epsilon must be positive.")
         if not isinstance(attrs["round_before_scale"], bool):
             raise IRSchemaError("NormApply round_before_scale must be boolean.")
+        if not isinstance(attrs.get("wider_parameters", False), bool):
+            raise IRSchemaError("NormApply wider_parameters must be boolean.")
         if attrs["math_mode"] not in ("fast", "accurate"):
             raise IRSchemaError("NormApply math_mode must be fast or accurate.")
         optional_dtypes = {}
@@ -98,6 +105,7 @@ class NormApply(OpDefinition):
             raise IRSchemaError("NormApply ggml_f32_v1 requires F32 RMS mean-square statistics without precision overrides.")
         return {**optional_dtypes, **profile,
                 **({"math_mode": attrs["math_mode"]} if attrs["math_mode"] != "fast" else {}),
+                **({"wider_parameters": True} if attrs.get("wider_parameters") else {}),
                 "axis": axis, "epsilon": epsilon, "use_mean": bool(attrs["use_mean"]),
                 "round_before_scale": attrs["round_before_scale"]}
 
@@ -127,8 +135,8 @@ class NormApply(OpDefinition):
         if stats != expected_stats:
             raise IRSchemaError(
                 f"NormApply stats type {stats!r} does not match expected {expected_stats!r}.")
-        _require_suffix_parameter(value, scale, axis, "scale")
-        _require_suffix_parameter(value, bias, axis, "bias")
+        _require_suffix_parameter(value, scale, axis, "scale", allow_wider=bool(attrs.get("wider_parameters")))
+        _require_suffix_parameter(value, bias, axis, "bias", allow_wider=bool(attrs.get("wider_parameters")))
         output = value
         dtype_override = attrs.get("output_dtype") or attrs.get("input_dtype")
         if dtype_override is not None:
@@ -170,14 +178,18 @@ class NormApply(OpDefinition):
                 raise IRSchemaError(
                     f"NormApply stats policy on normalized axis {index} must be broadcast.")
         parameter_rank = value.rank - axis
-        if scale.rank != parameter_rank or bias.rank != parameter_rank:
-            raise IRSchemaError("Distributed NormApply parameters must have normalized-suffix rank.")
-        for index in range(parameter_rank):
-            input_policy = value_type.axis_policies[axis + index]
-            if scale_type.axis_policies[index] != input_policy:
-                raise IRSchemaError(f"NormApply scale policy {index} must match the input suffix.")
-            if bias_type.axis_policies[index] != input_policy:
-                raise IRSchemaError(f"NormApply bias policy {index} must match the input suffix.")
+        allow_wider = bool(attrs.get("wider_parameters"))
+        if scale.rank < parameter_rank or scale.rank > value.rank or bias.rank < parameter_rank or bias.rank > value.rank:
+            if not allow_wider:
+                raise IRSchemaError("Distributed NormApply parameters must have normalized-suffix rank.")
+            raise IRSchemaError("Distributed NormApply parameters must cover the normalized suffix.")
+        for parameter_type, name in ((scale_type, "scale"), (bias_type, "bias")):
+            parameter = tensor_of(parameter_type)
+            start = value.rank - parameter.rank
+            for index in range(parameter.rank):
+                input_policy = value_type.axis_policies[start + index]
+                if parameter_type.axis_policies[index] != input_policy:
+                    raise IRSchemaError(f"NormApply {name} policy {index} must match the input suffix.")
         return replace(value_type, tensor=output, partial=None)
 
     @classmethod
@@ -254,10 +266,18 @@ class NormApply(OpDefinition):
         )
 
 
-def _require_suffix_parameter(value: TensorType, parameter: TensorType, axis: int, name: str) -> None:
+def _require_suffix_parameter(value: TensorType, parameter: TensorType, axis: int, name: str,
+                              *, allow_wider: bool = False) -> None:
     suffix = value.shape[axis:]
     if parameter.rank != len(suffix):
-        raise IRSchemaError(f"NormApply {name} rank must equal the normalized suffix rank.")
+        if not allow_wider:
+            raise IRSchemaError(f"NormApply {name} rank must equal the normalized suffix rank.")
+        # Opt-in (wider_parameters): parameters aligned to the end of the value shape may
+        # cover axes before the normalized suffix, broadcasting through unit dimensions.
+        start = value.rank - parameter.rank
+        if start < 0 or start > axis:
+            raise IRSchemaError(f"NormApply {name} rank must not exceed the value rank covering the normalized suffix.")
+        suffix = value.shape[start:]
     for expected, actual in zip(suffix, parameter.shape):
         if actual != expected and not (actual.is_fixed and actual.fixed_value == 1):
             raise IRSchemaError(f"NormApply {name} is not broadcastable to the normalized suffix.")

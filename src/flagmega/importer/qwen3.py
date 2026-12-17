@@ -4,11 +4,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, Mapping
 
 from flagmega.errors import ImporterError
-from flagmega.importer.checkpoint import Checkpoint, DirectoryCheckpoint, TensorInfo
+from flagmega.importer.checkpoint import Checkpoint, DirectoryCheckpoint, TensorInfo, checkpoint_from_path
 from flagmega.importer.source import attach_import_source_locations
 from flagmega.ir import (
     DType,
@@ -27,6 +28,45 @@ from flagmega.ir.ops.nn._paged_attention_state import (
 )
 from flagmega.ir.ops.tensors.pack import Pack
 from flagmega.ir.ops.tensors.unpack import Unpack
+
+NATIVE_ENCODINGS = ("IQ4_XS", "Q4_K", "Q4_0", "Q4_1", "Q6_K")
+
+
+def _native_attrs(encoding):
+    return {} if encoding is None else {"weight_encoding": encoding}
+
+
+def _placeholder_scale(builder, n, k, *, node_id):
+    return builder.call(
+        "builtin.splat_const",
+        [],
+        tensor_type(DType.FLOAT32, ((n + 127) // 128, (k + 127) // 128)),
+        id=node_id,
+        attrs={"value": 1.0},
+    )
+
+
+def _linear(builder, value, weight, encoding, *, node_id, output_type):
+    """Project ``value`` by ``weight``; native GGUF rows keep their packed storage."""
+    wide = {} if output_type.dtype == value.type.dtype else {"output_data_type": output_type.dtype.value}
+    if encoding is None:
+        return builder.call(
+            "math.matmul",
+            [value, weight],
+            output_type,
+            id=node_id,
+            attrs={"transpose_a": False, "transpose_b": True, **wide},
+        )
+    n = weight.type.shape[0].fixed_value
+    k = value.type.shape[1].fixed_value
+    scale = _placeholder_scale(builder, n, k, node_id=node_id + "_scale")
+    return builder.call(
+        "math.block_scaled_matmul",
+        [value, weight, scale],
+        output_type,
+        id=node_id,
+        attrs={"weight_block_n": 128, "weight_block_k": 128, "weight_encoding": encoding, **wide},
+    )
 
 
 @dataclass(frozen=True)
@@ -121,78 +161,105 @@ def _build_attention_dataflow(
     updated_state_id: str | None = None,
     position_embeddings=None,
     inverse_frequencies=(),
+    encodings: Mapping[str, str | None] | None = None,
 ):
-    """Build nncase's QKV/RoPE/cache/PagedAttention/O-projection boundaries."""
+    """Build nncase's QKV/RoPE/cache/PagedAttention/O-projection boundaries.
+
+    ``encodings`` names the native GGUF encoding of the ``query``, ``key``,
+    ``value`` and ``output`` projections; ``None`` entries are dense BF16 matrices.
+    """
 
     def node_id(suffix: str) -> str:
         return f"{prefix}_{suffix}" if prefix else suffix
 
     tokens = value.type.shape[0].fixed_value
 
-    def transpose_weight(role: str, weight, output_size: int):
-        return builder.call(
-            "tensors.permute",
-            [weight],
-            tensor_type(DType.BFLOAT16, (config.hidden_size, output_size)),
-            id=node_id(f"{role}_weight_kn"),
-            attrs={"axes": (1, 0)},
+    if encodings is None:
+        def transpose_weight(role: str, weight, output_size: int):
+            return builder.call(
+                "tensors.permute",
+                [weight],
+                tensor_type(DType.BFLOAT16, (config.hidden_size, output_size)),
+                id=node_id(f"{role}_weight_kn"),
+                attrs={"axes": (1, 0)},
+            )
+
+        q_weight_kn = transpose_weight("q", q_weight, config.query_size)
+        k_weight_kn = transpose_weight("k", k_weight, config.kv_size)
+        v_weight_kn = transpose_weight("v", v_weight, config.kv_size)
+        none = builder.call("builtin.none", [], NoneType(), id=node_id("qkv_none"))
+        projected_type = TupleType((
+            tensor_type(DType.BFLOAT16, (tokens, config.query_size)),
+            tensor_type(DType.BFLOAT16, (tokens, config.kv_size)),
+            tensor_type(DType.BFLOAT16, (tokens, config.kv_size)),
+        ))
+        projected = builder.call(
+            "nn.qkv_parallel_linear",
+            [
+                value,
+                q_weight_kn,
+                k_weight_kn,
+                v_weight_kn,
+                none,
+                none,
+                none,
+                none,
+                none,
+                none,
+                none,
+                none,
+                none,
+            ],
+            projected_type,
+            id=node_id("qkv_projection"),
+            attrs={
+                "num_heads": config.num_attention_heads,
+                "num_kv_heads": config.num_key_value_heads,
+                "output_data_type": DType.BFLOAT16.value,
+            },
         )
 
-    q_weight_kn = transpose_weight("q", q_weight, config.query_size)
-    k_weight_kn = transpose_weight("k", k_weight, config.kv_size)
-    v_weight_kn = transpose_weight("v", v_weight, config.kv_size)
-    none = builder.call("builtin.none", [], NoneType(), id=node_id("qkv_none"))
-    projected_type = TupleType((
-        tensor_type(DType.BFLOAT16, (tokens, config.query_size)),
-        tensor_type(DType.BFLOAT16, (tokens, config.kv_size)),
-        tensor_type(DType.BFLOAT16, (tokens, config.kv_size)),
-    ))
-    projected = builder.call(
-        "nn.qkv_parallel_linear",
-        [
-            value,
-            q_weight_kn,
-            k_weight_kn,
-            v_weight_kn,
-            none,
-            none,
-            none,
-            none,
-            none,
-            none,
-            none,
-            none,
-            none,
-        ],
-        projected_type,
-        id=node_id("qkv_projection"),
-        attrs={
-            "num_heads": config.num_attention_heads,
-            "num_kv_heads": config.num_key_value_heads,
-            "output_data_type": DType.BFLOAT16.value,
-        },
-    )
+        def projection(role: str, index: int, heads: int):
+            flat = builder.call(
+                "builtin.get_item",
+                [projected],
+                projected_type.fields[index],
+                id=node_id(f"{role}_flat"),
+                attrs={"index": index},
+            )
+            return builder.call(
+                "tensors.reshape",
+                [flat],
+                tensor_type(DType.BFLOAT16, (tokens, heads, config.head_dim)),
+                id=node_id(role),
+                attrs={"shape": (tokens, heads, config.head_dim)},
+            )
 
-    def projection(role: str, index: int, heads: int):
-        flat_type = projected_type.fields[index]
-        flat = builder.call(
-            "builtin.get_item",
-            [projected],
-            flat_type,
-            id=node_id(f"{role}_flat"),
-            attrs={"index": index},
-        )
-        return builder.call(
-            "tensors.reshape",
-            [flat],
-            tensor_type(DType.BFLOAT16, (tokens, heads, config.head_dim)),
-            id=node_id(role),
-            attrs={"shape": (tokens, heads, config.head_dim)},
-        )
+        query = projection("query", 0, config.num_attention_heads)
+        key = projection("key", 1, config.num_key_value_heads)
+        value_slots = projection("value", 2, config.num_key_value_heads)
+    else:
 
-    query = projection("query", 0, config.num_attention_heads)
-    key = projection("key", 1, config.num_key_value_heads)
-    value_slots = projection("value", 2, config.num_key_value_heads)
+        def projection(role: str, weight, heads: int):
+            flat = _linear(
+                builder,
+                value,
+                weight,
+                encodings[role],
+                node_id=node_id(f"{role}_flat"),
+                output_type=tensor_type(DType.BFLOAT16, (tokens, heads * config.head_dim)),
+            )
+            return builder.call(
+                "tensors.reshape",
+                [flat],
+                tensor_type(DType.BFLOAT16, (tokens, heads, config.head_dim)),
+                id=node_id(role),
+                attrs={"shape": (tokens, heads, config.head_dim)},
+            )
+
+        query = projection("query", q_weight, config.num_attention_heads)
+        key = projection("key", k_weight, config.num_key_value_heads)
+        value_slots = projection("value", v_weight, config.num_key_value_heads)
     if q_norm_weight is not None:
         query = builder.call(
             "nn.rms_norm",
@@ -289,12 +356,13 @@ def _build_attention_dataflow(
         id=node_id("attention_merged"),
         attrs={"shape": (tokens, config.query_size)},
     )
-    output = builder.call(
-        "math.matmul",
-        [merged, output_weight],
-        tensor_type(DType.BFLOAT16, (tokens, config.hidden_size)),
-        id=output_id or node_id("attention_output"),
-        attrs={"transpose_a": False, "transpose_b": True},
+    output = _linear(
+        builder,
+        merged,
+        output_weight,
+        None if encodings is None else encodings["output"],
+        node_id=output_id or node_id("attention_output"),
+        output_type=tensor_type(DType.BFLOAT16, (tokens, config.hidden_size)),
     )
     return output, updated_state
 
@@ -547,7 +615,7 @@ class Qwen3ModelImporter:
         self.native_compute_profile = _reject_native_profile(native_compute_profile)
         self.num_tokens = _validate_execution(execution_phase, num_tokens)
         self.checkpoint = (
-            DirectoryCheckpoint(checkpoint) if isinstance(checkpoint, str) else checkpoint
+            checkpoint_from_path(checkpoint) if isinstance(checkpoint, (str, Path)) else checkpoint
         )
         self.block_size = block_size
         self.num_blocks = num_blocks
@@ -638,10 +706,10 @@ class Qwen3ModelImporter:
             node_id: str,
             rdata_group: Mapping[str, object] | None = None,
         ):
-            info = self._require_tensor(key, shape, DType.BFLOAT16)
-            return builder.weight(
+            info = self._weight_info(key, shape)
+            weight = builder.weight(
                 name,
-                tensor_type(info.dtype, info.shape),
+                info.storage_type,
                 source=info.source,
                 key=key,
                 id=node_id,
@@ -651,8 +719,58 @@ class Qwen3ModelImporter:
                     else {"rdata_group": dict(rdata_group)}
                 ),
             )
+            if info.dtype == DType.FLOAT32:
+                # GGUF keeps RMSNorm scales in F32; the kernel contract is BF16.
+                weight = builder.call(
+                    "tensors.cast",
+                    [weight],
+                    tensor_type(DType.BFLOAT16, shape),
+                    id=node_id + "_bf16",
+                    attrs={"dtype": DType.BFLOAT16.value},
+                )
+            return weight, info
 
-        embedding_weight = weight_at(
+        # A decode function body fixes one storage type and encoding per
+        # projection, so layers sharing an encoding signature share a body.
+        projections = {
+            "self_attn.q_proj.weight": (config.query_size, config.hidden_size),
+            "self_attn.k_proj.weight": (config.kv_size, config.hidden_size),
+            "self_attn.v_proj.weight": (config.kv_size, config.hidden_size),
+            "self_attn.o_proj.weight": (config.hidden_size, config.query_size),
+            "mlp.gate_proj.weight": (config.intermediate_size, config.hidden_size),
+            "mlp.up_proj.weight": (config.intermediate_size, config.hidden_size),
+            "mlp.down_proj.weight": (config.hidden_size, config.intermediate_size),
+        }
+        signatures, layer_signatures, layer_encodings = {}, [], []
+        for layer, prefix in enumerate(self.layer_prefixes):
+            encodings, storage = {}, {}
+            for name, shape in projections.items():
+                info = self._weight_info(prefix + name, shape)
+                encodings[name] = info.quant_type
+                storage[name] = info.storage_type
+            if encodings["mlp.gate_proj.weight"] != encodings["mlp.up_proj.weight"]:
+                raise ImporterError("Qwen3 native MLP requires matching GGUF encodings for gate and up projections.")
+            signature = tuple(encodings.values())
+            signatures.setdefault(signature, {"encodings": encodings, "storage": storage, "layers": []})
+            signatures[signature]["layers"].append(layer)
+            layer_signatures.append(signature)
+            layer_encodings.append(encodings)
+        # The signature covering the most layers keeps the plain name.
+        variants = sorted(signatures.values(), key=lambda variant: (-len(variant["layers"]), variant["layers"][0]))
+        for index, variant in enumerate(variants):
+            variant["name"] = "decode_layer" if index == 0 else f"decode_layer_{index}"
+
+        def layer_group(layer: int, name: str) -> dict[str, object]:
+            # A readonly group holds one physical type and dense indices, so
+            # layers whose encoding differs join their own per-encoding group.
+            encoding = layer_encodings[layer].get(name)
+            peers = [peer for peer, encodings in enumerate(layer_encodings) if encodings.get(name) == encoding]
+            return {
+                "name": f"qwen3.layer.{name}" + ("" if encoding is None else f"[{encoding}]"),
+                "index": peers.index(layer),
+                "count": len(peers),
+            }
+        embedding_weight, embedding_info = weight_at(
             "embed_tokens.weight",
             self.model_prefix + "embed_tokens.weight",
             (config.vocab_size, config.hidden_size),
@@ -663,16 +781,8 @@ class Qwen3ModelImporter:
             [input_ids, embedding_weight],
             hidden_type,
             id="token_embedding",
-            attrs={"padding_idx": config.padding_idx},
+            attrs={"padding_idx": config.padding_idx, **_native_attrs(embedding_info.quant_type)},
         )
-
-        def decode_parameter(name: str, value_type):
-            return builder.var(
-                name,
-                value_type,
-                id=f"decode_layer_{name}",
-                metadata={"function_parameter": "decode_layer"},
-            )
 
         # nncase/HuggingFace: positions belong to the token step and are
         # shared across layers. Cache writes do not advance the step until
@@ -680,131 +790,159 @@ class Qwen3ModelImporter:
         position_embeddings = _build_rotary_embedding(
             builder, prefix="main", value=hidden, state=state, config=config,
         )
-        decode_cos = decode_parameter("rotary_cos", position_embeddings[0].type)
-        decode_sin = decode_parameter("rotary_sin", position_embeddings[1].type)
 
-        decode_hidden = decode_parameter("hidden", hidden_type)
-        decode_state = decode_parameter("state", state_type)
-        decode_input_norm_weight = decode_parameter(
-            "input_norm_weight", tensor_type(DType.BFLOAT16, [config.hidden_size])
-        )
-        decode_q_weight = decode_parameter(
-            "q_weight", tensor_type(DType.BFLOAT16, [config.query_size, config.hidden_size])
-        )
-        decode_k_weight = decode_parameter(
-            "k_weight", tensor_type(DType.BFLOAT16, [config.kv_size, config.hidden_size])
-        )
-        decode_v_weight = decode_parameter(
-            "v_weight", tensor_type(DType.BFLOAT16, [config.kv_size, config.hidden_size])
-        )
-        decode_q_norm_weight = decode_parameter(
-            "q_norm_weight", tensor_type(DType.BFLOAT16, [config.head_dim])
-        )
-        decode_k_norm_weight = decode_parameter(
-            "k_norm_weight", tensor_type(DType.BFLOAT16, [config.head_dim])
-        )
-        decode_o_weight = decode_parameter(
-            "o_weight", tensor_type(DType.BFLOAT16, [config.hidden_size, config.query_size])
-        )
-        decode_post_norm_weight = decode_parameter(
-            "post_norm_weight", tensor_type(DType.BFLOAT16, [config.hidden_size])
-        )
-        decode_gate_weight = decode_parameter(
-            "gate_weight",
-            tensor_type(DType.BFLOAT16, [config.intermediate_size, config.hidden_size]),
-        )
-        decode_up_weight = decode_parameter(
-            "up_weight",
-            tensor_type(DType.BFLOAT16, [config.intermediate_size, config.hidden_size]),
-        )
-        decode_down_weight = decode_parameter(
-            "down_weight",
-            tensor_type(DType.BFLOAT16, [config.hidden_size, config.intermediate_size]),
-        )
-        decode_layer_id = decode_parameter(
-            "layer_id", tensor_type(DType.INT32, [])
-        )
-        decode_advance_sequence = decode_parameter(
-            "advance_sequence", tensor_type(DType.BOOL, [])
-        )
-        decode_parameters = (
-            decode_hidden,
-            decode_state,
-            decode_input_norm_weight,
-            decode_q_weight,
-            decode_k_weight,
-            decode_v_weight,
-            decode_q_norm_weight,
-            decode_k_norm_weight,
-            decode_o_weight,
-            decode_post_norm_weight,
-            decode_gate_weight,
-            decode_up_weight,
-            decode_down_weight,
-            decode_layer_id,
-            decode_advance_sequence,
-            decode_cos,
-            decode_sin,
-        )
+        def build_decode_body(name, encodings, storage):
+            def decode_parameter(parameter: str, value_type):
+                return builder.var(
+                    parameter,
+                    value_type,
+                    id=f"{name}_{parameter}",
+                    metadata={"function_parameter": name},
+                )
+            decode_cos = decode_parameter("rotary_cos", position_embeddings[0].type)
+            decode_sin = decode_parameter("rotary_sin", position_embeddings[1].type)
 
-        decode_normalized = builder.call(
-            "nn.rms_norm",
-            [decode_hidden, decode_input_norm_weight],
-            hidden_type,
-            id="decode_layer_input_norm",
-            attrs={"epsilon": config.epsilon, "weight_bias": 0.0},
-        )
-        decode_attention_output, decode_updated_state = _build_attention_dataflow(
-            builder,
-            prefix="decode_layer",
-            value=decode_normalized,
-            state=decode_state,
-            q_weight=decode_q_weight,
-            k_weight=decode_k_weight,
-            v_weight=decode_v_weight,
-            q_norm_weight=decode_q_norm_weight,
-            k_norm_weight=decode_k_norm_weight,
-            output_weight=decode_o_weight,
-            layer_id=decode_layer_id,
-            advance_sequence=decode_advance_sequence,
-            config=config,
-            output_id="decode_layer_attention_output",
-            updated_state_id="decode_layer_updated_state",
-            position_embeddings=(decode_cos, decode_sin),
-        )
-        decode_after_attention = builder.call(
-            "math.add",
-            [decode_hidden, decode_attention_output],
-            hidden_type,
-            id="decode_layer_after_attention",
-        )
-        decode_mlp_input = builder.call(
-            "nn.rms_norm",
-            [decode_after_attention, decode_post_norm_weight],
-            hidden_type,
-            id="decode_layer_post_attention_norm",
-            attrs={"epsilon": config.epsilon, "weight_bias": 0.0},
-        )
-        decode_mlp_gate_up = builder.call(
-            "nn.dense_matmul_glu",
-            [decode_mlp_input, decode_gate_weight, decode_up_weight],
-            intermediate_type,
-            id="decode_layer_mlp_gate_up",
-            attrs=get_definition("nn.dense_matmul_glu").normalize_attrs({"activation": "silu"}),
-        )
-        decode_mlp_output = builder.call(
-            "math.matmul",
-            [decode_mlp_gate_up, decode_down_weight],
-            hidden_type,
-            id="decode_layer_mlp_down",
-            attrs={"transpose_a": False, "transpose_b": True},
-        )
-        decode_output = builder.call(
-            "math.add",
-            [decode_after_attention, decode_mlp_output],
-            hidden_type,
-            id="decode_layer_output",
-        )
+            decode_hidden = decode_parameter("hidden", hidden_type)
+            decode_state = decode_parameter("state", state_type)
+            decode_input_norm_weight = decode_parameter(
+                "input_norm_weight", tensor_type(DType.BFLOAT16, [config.hidden_size])
+            )
+            decode_q_weight = decode_parameter("q_weight", storage["self_attn.q_proj.weight"])
+            decode_k_weight = decode_parameter("k_weight", storage["self_attn.k_proj.weight"])
+            decode_v_weight = decode_parameter("v_weight", storage["self_attn.v_proj.weight"])
+            decode_q_norm_weight = decode_parameter(
+                "q_norm_weight", tensor_type(DType.BFLOAT16, [config.head_dim])
+            )
+            decode_k_norm_weight = decode_parameter(
+                "k_norm_weight", tensor_type(DType.BFLOAT16, [config.head_dim])
+            )
+            decode_o_weight = decode_parameter("o_weight", storage["self_attn.o_proj.weight"])
+            decode_post_norm_weight = decode_parameter(
+                "post_norm_weight", tensor_type(DType.BFLOAT16, [config.hidden_size])
+            )
+            decode_gate_weight = decode_parameter("gate_weight", storage["mlp.gate_proj.weight"])
+            decode_up_weight = decode_parameter("up_weight", storage["mlp.up_proj.weight"])
+            decode_down_weight = decode_parameter("down_weight", storage["mlp.down_proj.weight"])
+            decode_layer_id = decode_parameter(
+                "layer_id", tensor_type(DType.INT32, [])
+            )
+            decode_advance_sequence = decode_parameter(
+                "advance_sequence", tensor_type(DType.BOOL, [])
+            )
+            decode_parameters = (
+                decode_hidden,
+                decode_state,
+                decode_input_norm_weight,
+                decode_q_weight,
+                decode_k_weight,
+                decode_v_weight,
+                decode_q_norm_weight,
+                decode_k_norm_weight,
+                decode_o_weight,
+                decode_post_norm_weight,
+                decode_gate_weight,
+                decode_up_weight,
+                decode_down_weight,
+                decode_layer_id,
+                decode_advance_sequence,
+                decode_cos,
+                decode_sin,
+            )
+
+            attention_encodings = None
+            if any(encodings[name] is not None for name in (
+                    "self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight",
+                    "self_attn.o_proj.weight")):
+                attention_encodings = {
+                    "query": encodings["self_attn.q_proj.weight"],
+                    "key": encodings["self_attn.k_proj.weight"],
+                    "value": encodings["self_attn.v_proj.weight"],
+                    "output": encodings["self_attn.o_proj.weight"],
+                }
+
+            decode_normalized = builder.call(
+                "nn.rms_norm",
+                [decode_hidden, decode_input_norm_weight],
+                hidden_type,
+                id=f"{name}_input_norm",
+                attrs={"epsilon": config.epsilon, "weight_bias": 0.0},
+            )
+            decode_attention_output, decode_updated_state = _build_attention_dataflow(
+                builder,
+                prefix=name,
+                value=decode_normalized,
+                state=decode_state,
+                q_weight=decode_q_weight,
+                k_weight=decode_k_weight,
+                v_weight=decode_v_weight,
+                q_norm_weight=decode_q_norm_weight,
+                k_norm_weight=decode_k_norm_weight,
+                output_weight=decode_o_weight,
+                layer_id=decode_layer_id,
+                advance_sequence=decode_advance_sequence,
+                config=config,
+                output_id=f"{name}_attention_output",
+                updated_state_id=f"{name}_updated_state",
+                position_embeddings=(decode_cos, decode_sin),
+                encodings=attention_encodings,
+            )
+            decode_after_attention = builder.call(
+                "math.add",
+                [decode_hidden, decode_attention_output],
+                hidden_type,
+                id=f"{name}_after_attention",
+            )
+            decode_mlp_input = builder.call(
+                "nn.rms_norm",
+                [decode_after_attention, decode_post_norm_weight],
+                hidden_type,
+                id=f"{name}_post_attention_norm",
+                attrs={"epsilon": config.epsilon, "weight_bias": 0.0},
+            )
+            if encodings["mlp.gate_proj.weight"] is not None:
+                gate_up_scale = _placeholder_scale(
+                    builder, config.intermediate_size, config.hidden_size, node_id=f"{name}_gate_up_scale")
+                decode_mlp_gate_up = builder.call(
+                    "nn.matmul_glu",
+                    [decode_mlp_input, decode_gate_weight, decode_up_weight, gate_up_scale, gate_up_scale],
+                    intermediate_type,
+                    id=f"{name}_mlp_gate_up",
+                    attrs=get_definition("nn.matmul_glu").normalize_attrs({
+                        "activation": "silu",
+                        "weight_block_n": 128,
+                        "weight_block_k": 128,
+                        "gate_weight_encoding": encodings["mlp.gate_proj.weight"],
+                        "up_weight_encoding": encodings["mlp.up_proj.weight"],
+                    }),
+                )
+            else:
+                decode_mlp_gate_up = builder.call(
+                    "nn.dense_matmul_glu",
+                    [decode_mlp_input, decode_gate_weight, decode_up_weight],
+                    intermediate_type,
+                    id=f"{name}_mlp_gate_up",
+                    attrs=get_definition("nn.dense_matmul_glu").normalize_attrs({"activation": "silu"}),
+                )
+            decode_mlp_output = _linear(
+                builder,
+                decode_mlp_gate_up,
+                decode_down_weight,
+                encodings["mlp.down_proj.weight"],
+                node_id=f"{name}_mlp_down",
+                output_type=hidden_type,
+            )
+            decode_output = builder.call(
+                "math.add",
+                [decode_after_attention, decode_mlp_output],
+                hidden_type,
+                id=f"{name}_output",
+            )
+            return decode_parameters, [decode_output, decode_updated_state]
+
+        decode_bodies = {
+            variant["name"]: build_decode_body(variant["name"], variant["encodings"], variant["storage"])
+            for variant in variants
+        }
 
         for layer, layer_prefix in enumerate(self.layer_prefixes):
             prefix = f"layer_{layer}"
@@ -815,12 +953,8 @@ class Qwen3ModelImporter:
                     layer_prefix + name,
                     shape,
                     node_id=f"w_{prefix}_{name.replace('.', '_')}",
-                    rdata_group={
-                        "name": f"qwen3.layer.{name}",
-                        "index": layer,
-                        "count": config.num_hidden_layers,
-                    },
-                )
+                    rdata_group=layer_group(layer, name),
+                )[0]
 
             input_norm_weight = layer_weight(
                 "input_layernorm.weight", (config.hidden_size,)
@@ -888,7 +1022,7 @@ class Qwen3ModelImporter:
                 TupleType((hidden_type, state_type)),
                 id=f"{prefix}_decode_layer_call",
                 effect=effect("read_write", "paged_attention_kv_cache"),
-                attrs={"callee": "decode_layer"},
+                attrs={"callee": signatures[layer_signatures[layer]]["name"]},
                 metadata={"layer_index": layer},
             )
             hidden = builder.call(
@@ -915,7 +1049,7 @@ class Qwen3ModelImporter:
             self.model_prefix + "norm.weight",
             (config.hidden_size,),
             node_id="w_norm_weight",
-        )
+        )[0]
         head_input = hidden
         head_hidden_type = hidden_type
         head_logits_bf16_type = logits_bf16_type
@@ -943,28 +1077,37 @@ class Qwen3ModelImporter:
             attrs={"epsilon": config.epsilon, "weight_bias": 0.0},
         )
         if config.tie_word_embeddings:
-            lm_head_weight = embedding_weight
+            lm_head_weight, lm_head_info = embedding_weight, embedding_info
         else:
-            lm_head_weight = weight_at(
+            lm_head_weight, lm_head_info = weight_at(
                 "lm_head.weight",
                 "lm_head.weight",
                 (config.vocab_size, config.hidden_size),
                 node_id="w_lm_head_weight",
             )
-        logits_bf16 = builder.call(
-            "math.matmul",
-            [final_hidden, lm_head_weight],
-            head_logits_bf16_type,
-            id="lm_head",
-            attrs={"transpose_a": False, "transpose_b": True},
-        )
-        logits = builder.call(
-            "tensors.cast",
-            [logits_bf16],
-            head_logits_type,
-            id="logits",
-            attrs={"dtype": DType.FLOAT32.value},
-        )
+        if lm_head_info.quant_type is not None:
+            # Native projections have no BF16 rounding to widen from, so FP32 is
+            # the projection result itself rather than a runtime cast.
+            logits = _linear(
+                builder, final_hidden, lm_head_weight, lm_head_info.quant_type,
+                node_id="logits", output_type=head_logits_type,
+            )
+        else:
+            logits_bf16 = _linear(
+                builder,
+                final_hidden,
+                lm_head_weight,
+                None,
+                node_id="lm_head",
+                output_type=head_logits_bf16_type,
+            )
+            logits = builder.call(
+                "tensors.cast",
+                [logits_bf16],
+                head_logits_type,
+                id="logits",
+                attrs={"dtype": DType.FLOAT32.value},
+            )
         if self.execution_phase == "prefill":
             # Prefill emits only the last token's logits (next-token prediction).
             builder.function("main", [input_ids, entry_state], [logits, state])
@@ -975,16 +1118,17 @@ class Qwen3ModelImporter:
             builder.function(
                 "main", [input_ids, entry_state], [logits, next_token, state]
             )
-        builder.function(
-            "decode_layer",
-            decode_parameters,
-            [decode_output, decode_updated_state],
-            attrs={
-                "calling_convention": "device",
-                "noinline": True,
-                "reusable": True,
-            },
-        )
+        for name, (parameters, outputs) in decode_bodies.items():
+            builder.function(
+                name,
+                parameters,
+                outputs,
+                attrs={
+                    "calling_convention": "device",
+                    "noinline": True,
+                    "reusable": True,
+                },
+            )
         return verify_module(attach_import_source_locations(
             builder.build(entry="main"),
             architecture="Qwen3ForCausalLM",
@@ -997,6 +1141,20 @@ class Qwen3ModelImporter:
             raise ImporterError(f"Tensor {key!r} must have shape {shape}, got {info.shape}.")
         if info.dtype != dtype:
             raise ImporterError(f"Tensor {key!r} must use {dtype.value}, got {info.dtype.value}.")
+        return info
+
+    def _weight_info(self, key: str, shape: tuple[int, ...]) -> TensorInfo:
+        info = self.checkpoint.tensor_info(key)
+        if info.shape != shape:
+            raise ImporterError(f"Tensor {key!r} must have shape {shape}, got {info.shape}.")
+        if info.quant_type is not None:
+            if info.quant_type not in NATIVE_ENCODINGS:
+                raise ImporterError(f"Tensor {key!r} uses unsupported GGUF encoding {info.quant_type!r}; "
+                                    f"FlagMega natively decodes {list(NATIVE_ENCODINGS)}.")
+            return info
+        dense = info.dtype == DType.BFLOAT16 or (len(shape) == 1 and info.dtype == DType.FLOAT32)
+        if not dense:
+            raise ImporterError(f"Tensor {key!r} must use {DType.BFLOAT16.value}, got {info.dtype.value}.")
         return info
 
 

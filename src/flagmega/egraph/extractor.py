@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from typing import IO, Callable, Mapping
 
 from flagmega.diagnostics import DumpFlags, DumpScope
-from flagmega.egraph.graph import EClassView, EGraph, ENode, attrs_key_for
+from flagmega.egraph.graph import EClassView, EGraph, ENode, attrs_key_for, runtime_boundary
 from flagmega.errors import IRVerificationError
 from flagmega.ir import IRModule, Node, verify_module
 
@@ -298,7 +298,7 @@ def _materialize(graph: EGraph, module: IRModule, picks: Mapping[ENode, bool]) -
         if node_id in active_originals:
             raise IRVerificationError(f"IR contains a cycle through node {node_id!r}.", node_id=node_id)
         node = module.node_map[node_id]
-        if node.effect.is_pure and graph.has_node_id(node_id):
+        if node.effect.is_pure and not runtime_boundary(node) and graph.has_node_id(node_id):
             value = emit_class(graph.class_for_node(node_id))
             original_values[node_id] = value
             return value
@@ -327,7 +327,7 @@ def _materialize(graph: EGraph, module: IRModule, picks: Mapping[ENode, bool]) -
         for parameter in function.parameters:
             emit_original(parameter)
     for node in module.nodes:
-        if not node.effect.is_pure:
+        if not node.effect.is_pure or runtime_boundary(node):
             emit_original(node.id)
     functions = tuple(replace(
         function,

@@ -69,7 +69,7 @@ class TritonTirLoweringPolicy:
             from flagmega.codegen.triton.fusion import require_fusion
             require_fusion(node, tuple(module.node_map[value] for value in node.inputs))
             inputs = tuple(resolve(input_id) for input_id in node.inputs)
-            if node.op in {"nn.gdn_state_slice", "tir.ref_slice"}:
+            if node.op in {"nn.gdn_state_slice", "nn.ple_state_slice", "tir.ref_slice"}:
                 # A reference view is address computation, never a compute
                 # kernel or a fresh state allocation. Bufferize owns its spans.
                 nodes.append(
@@ -287,6 +287,7 @@ class TritonTirLoweringPolicy:
             "target_implementation_model": dict(
                 target.triton_implementation_model.snapshot()
             ),
+            **getattr(target, "execution_metadata", lambda: {})(),
             "codegen_template_target": {
                 "platform": target.codegen_platform,
                 "architecture": target.codegen_architecture,

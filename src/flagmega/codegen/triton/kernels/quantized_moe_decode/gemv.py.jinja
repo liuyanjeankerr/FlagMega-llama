@@ -1,0 +1,7 @@
+# flagmega-kernel: quantized_moe_decode/gemv platform=generic
+{# The C++ backend owns this family's only implementation: the fused
+   decode-1 MoE walks the packed expert banks with the FTT quantized dot
+   primitives and OpenMP team rendezvous. The Triton route never selects
+   the candidate (the provider gates on the C++ backend), so this shell
+   exists for catalog admission and refuses to render. #}
+{% do require_codegen(False, "quantized_moe_decode/gemv has no Triton source; compile with the C++ backend.") %}

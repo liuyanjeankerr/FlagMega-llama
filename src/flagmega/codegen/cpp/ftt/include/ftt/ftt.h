@@ -26,8 +26,16 @@
 #elif defined(FTT_ARCH_NVIDIA)
 #include "arch/nvidia/arch_types.h"
 #include "arch/nvidia/primitive_ops.h"
+#elif defined(FTT_ARCH_CPU)
+#include "arch/cpu/arch_types.h"
+#include "arch/cpu/primitive_ops.h"
 #endif
 
 #if defined(FTT_ARCH_ILUVATAR) || defined(FTT_ARCH_NVIDIA)
 #include "primitive_ops.h"
+#endif
+#if defined(FTT_ARCH_CPU)
+#include "primitive_ops.h"
+#include "arch/cpu/packed_dot.h"
+#include "arch/cpu/packed_int8_dot.h"
 #endif

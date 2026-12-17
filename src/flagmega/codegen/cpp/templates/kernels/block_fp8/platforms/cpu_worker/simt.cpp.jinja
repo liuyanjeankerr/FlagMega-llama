@@ -1,0 +1,348 @@
+// flagmega-kernel: block_fp8/simt platform=cpu_worker
+#include <algorithm>
+#include <ftt/balanced_loop.h>
+#include <ftt/quantized_ops.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "block_fp8" and call.variant == "simt" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates(worker=true) }}
+{{ entry.worker_identity() }}
+    auto *const ftt_source = {{ call.value | cppexpr }};
+    auto *const ftt_weight = {{ call.weight | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+{% if call.local_m_capacity | default(1) == 1 %}
+    const auto ftt_prepared = ftt::quantized::prepare<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+        ftt_source, {{ call.k }}LL);
+{% set grouped = call.local_n_capacity % 4 == 0 and call.weight_encoding == "Q6_K"
+                 and call.local_n_capacity >= 65536 %}
+{% if grouped %}
+    // 4-row groups for large-n Q6_K sites (the logits GEMV): dot_rows interleaves four
+    // independent per-row accumulator chains inside the superblock loop, which widens the
+    // memory-level parallelism enough to cut the big site's time and, more importantly,
+    // absorbs DRAM latency spikes (step max 137ms vs 401-759ms without). Small-n sites
+    // (attention projections, n=4096) measured slower grouped - too few iterations per
+    // thread to amortize - so they keep the scalar loop. Q4_0 regressed in the same
+    // experiment and stays scalar at any size. A group keeps the scalar form's per-row
+    // arithmetic, block order and stores; non-affine row offsets or a per-row mask fall
+    // the group back to the scalar body, so results are bitwise the single-row loop's.
+    auto ftt_bfp_row = [&](ftt::dim_t local_n_offsets) {
+        return reinterpret_cast<const unsigned char *>(ftt_weight) + ({{ call.weight_row_offset | cppexpr }});
+    };
+    auto ftt_bfp_mask = [&](ftt::dim_t local_n_offsets) { return ({{ call.n_mask | cppexpr }}); };
+    auto ftt_bfp_dst = [&](ftt::dim_t local_n_offsets) { return {{ call.destination_offset | cppexpr }}; };
+{{ entry.balanced_loop("ftt_bfp_group", call.local_n_capacity // 4) }}
+        const ftt::dim_t ftt_bfp_n0 = ftt_bfp_group * 4;
+        const auto *const ftt_bfp_row0 = ftt_bfp_row(ftt_bfp_n0);
+        const ftt::dim_t ftt_bfp_step = ftt_bfp_row(ftt_bfp_n0 + 1) - ftt_bfp_row0;
+        const bool ftt_bfp_uniform =
+            ftt_bfp_mask(ftt_bfp_n0) && ftt_bfp_mask(ftt_bfp_n0 + 1)
+            && ftt_bfp_mask(ftt_bfp_n0 + 2) && ftt_bfp_mask(ftt_bfp_n0 + 3)
+            && ftt_bfp_step == ftt_bfp_row(ftt_bfp_n0 + 2) - ftt_bfp_row(ftt_bfp_n0 + 1)
+            && ftt_bfp_step == ftt_bfp_row(ftt_bfp_n0 + 3) - ftt_bfp_row(ftt_bfp_n0 + 2);
+        if (ftt_bfp_uniform) {
+            ftt::quantized::prefetch_bytes(ftt_bfp_row0 + ftt::quantized::prefetch_distance());
+            float ftt_bfp_acc[4];
+            ftt::quantized::dot_rows<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}, 4>(
+                ftt_prepared, ftt_bfp_row0, ftt_bfp_step, {{ call.k }}LL, ftt_bfp_acc);
+            for (int ftt_bfp_i = 0; ftt_bfp_i < 4; ++ftt_bfp_i)
+                ftt_result[ftt_bfp_dst(ftt_bfp_n0 + ftt_bfp_i)] =
+                    ftt::store_as(ftt_result, ftt_bfp_acc[ftt_bfp_i]);
+        } else {
+            for (int ftt_bfp_i = 0; ftt_bfp_i < 4; ++ftt_bfp_i) {
+                const ftt::dim_t local_n_offsets = ftt_bfp_n0 + ftt_bfp_i;
+                if (!(ftt_bfp_mask(local_n_offsets))) continue;
+                const auto *row = ftt_bfp_row(local_n_offsets);
+                ftt::quantized::prefetch_bytes(row  + ftt::quantized::prefetch_distance());
+                const float accumulator = ftt::quantized::dot<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+                    ftt_prepared, row, {{ call.k }}LL);
+                ftt_result[ftt_bfp_dst(local_n_offsets)] = ftt::store_as(ftt_result, accumulator);
+            }
+        }
+    }
+{% else %}
+{{ entry.balanced_loop("local_n_offsets", call.local_n_capacity) }} {
+        if (!({{ call.n_mask | cppexpr }})) continue;
+        const auto *row = reinterpret_cast<const unsigned char *>(ftt_weight)
+            + ({{ call.weight_row_offset | cppexpr }});
+        ftt::quantized::prefetch_bytes(row  + ftt::quantized::prefetch_distance());
+        const float accumulator = ftt::quantized::dot<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+            ftt_prepared, row, {{ call.k }}LL);
+        ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, accumulator);
+    }
+{% endif %}
+{% else %}
+    // {{ call.local_m_capacity }} token rows: each activation row is quantized once (as its decode step would), then
+    // every weight row this worker owns is read once and applied to all of them.
+    (void)ftt_source;
+    using ftt_prepared_t = decltype(ftt::quantized::prepare_slot<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+        ftt_source, {{ call.k }}LL, 0, 1));
+{% set tile_rowb = {"Q4_0": 18, "Q4_1": 20, "Q8_0": 34}.get(call.weight_encoding, 0) %}
+{% set tile_owner = tile_rowb > 0 and call.local_n_capacity % 4 == 0 and call.k % 32 == 0
+                    and call.local_m_capacity >= 64 and call.local_m_capacity * call.k >= 1048576
+                    and call.local_n_capacity * (call.k // 32) * tile_rowb <= 5242880 %}
+{% if tile_owner %}
+{% set tile_T = ([16, [call.local_m_capacity // 8, 64] | min] | max) // 4 * 4 %}
+{% set tile_n = (call.local_m_capacity + tile_T - 1) // tile_T %}
+    if (ftt::quantized::prefill_relaxed(){% if call.local_n_capacity % 8 == 0 %} && !ftt::quantized::prefill_bf16(){% endif %}) {
+    // tile-owner relaxed: the token rows are split into {{ tile_T }}-row tiles owned by single workers.
+    // The owner quantizes only its tile's rows and interleaves them into a tile-local pair set
+    // ({{ tile_T }}*k code bytes, L2-resident, versus M*k for the whole-call set that every row
+    // group re-read), then streams every weight-row group for the tile. No worker quantizes rows
+    // owned by another worker. Results are bit-identical to the whole-call relaxed path.
+{{ entry.static_loop("bfp_tile", tile_n) }}
+        const ftt::dim_t bfp_t0 = bfp_tile * {{ tile_T }};
+        const ftt::dim_t bfp_nt = std::min<ftt::dim_t>({{ tile_T }}LL, {{ call.local_m_capacity }}LL - bfp_t0);
+        ftt_prepared_t bfp_prep[{{ tile_T }}];
+        const ftt_prepared_t *bfp_tile_tok[{{ tile_T }}];
+        for (ftt::dim_t bfp_tm = 0; bfp_tm < bfp_nt; ++bfp_tm) {
+            const ftt::dim_t bfp_local_m = bfp_t0 + bfp_tm;
+            bfp_prep[bfp_tm] = ftt::quantized::prepare_slot<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+                {{ call.value_row | cppexpr }}, {{ call.k }}LL, bfp_tm, bfp_nt);
+            bfp_tile_tok[bfp_tm] = &bfp_prep[bfp_tm];
+        }
+{% if call.weight_encoding == "Q4_1" %}
+        // relaxed_rows4 has no mmla path for the Q4_1 min term, so the whole-call path runs the
+        // exact dot_tile. Keep an empty pair set here so the rows8/rows4 front ends take that same
+        // exact fallback: bit-identical results, still one weight decode per 8 token rows.
+        {% raw %}const ftt::quantized::detail_relaxed_pairs bfp_pairs{{}, static_cast<int>(bfp_nt)};{% endraw %}
+{% else %}
+        const auto bfp_pairs = ftt::quantized::relaxed_tokens<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}, 4>(
+            bfp_tile_tok, static_cast<int>(bfp_nt), {{ call.k }}LL);
+{% endif %}
+        for (ftt::dim_t bfp_base = 0; bfp_base < {{ call.local_n_capacity }}LL; bfp_base += 8) {
+{% if call.local_n_capacity % 8 != 0 %}
+            if (bfp_base + 8 <= {{ call.local_n_capacity }}LL) {
+{% endif %}
+            const ftt::dim_t bfp_local_m = 0;
+            const unsigned char *bfp_rows[8];
+            bool bfp_active[8];
+            for (int bfp_r = 0; bfp_r < 8; ++bfp_r) {
+                const ftt::dim_t local_n_offsets = bfp_base + bfp_r;
+                bfp_active[bfp_r] = {{ call.n_mask | cppexpr }};
+                bfp_rows[bfp_r] = reinterpret_cast<const unsigned char *>(ftt_weight) + ({{ call.weight_row_offset | cppexpr }});
+            }
+            const ftt::dim_t bfp_stride = bfp_rows[1] - bfp_rows[0];
+            bool bfp_uniform = true;
+            for (int bfp_r = 0; bfp_r < 8; ++bfp_r)
+                bfp_uniform = bfp_uniform && bfp_active[bfp_r]
+                    && (bfp_r == 0 || bfp_rows[bfp_r] - bfp_rows[bfp_r - 1] == bfp_stride);
+            ftt::quantized::prefetch_bytes(bfp_rows[0] + ftt::quantized::prefetch_distance());
+            float bfp_out[8 * {{ tile_T }}];
+            if (bfp_uniform) {
+                ftt::quantized::relaxed_rows8<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+                    bfp_pairs, bfp_tile_tok, bfp_rows[0], bfp_stride, {{ call.k }}LL, bfp_out,
+                    static_cast<int>(bfp_nt));
+            } else {
+                for (int bfp_r = 0; bfp_r < 8; ++bfp_r) {
+                    if (!bfp_active[bfp_r]) continue;
+                    for (ftt::dim_t bfp_m0 = 0; bfp_m0 < bfp_nt; bfp_m0 += 8) {
+                        const int bfp_nt8 = static_cast<int>(std::min<ftt::dim_t>(8, bfp_nt - bfp_m0));
+                        float bfp_row_out[8];
+                        ftt::quantized::dot_tile<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}, 1>(
+                            bfp_tile_tok + bfp_m0, bfp_nt8, bfp_rows[bfp_r], 0, {{ call.k }}LL, bfp_row_out);
+                        for (int bfp_i = 0; bfp_i < bfp_nt8; ++bfp_i)
+                            bfp_out[bfp_r * bfp_nt + bfp_m0 + bfp_i] = bfp_row_out[bfp_i];
+                    }
+                }
+            }
+            for (int bfp_r = 0; bfp_r < 8; ++bfp_r) {
+                if (!bfp_active[bfp_r]) continue;
+                const ftt::dim_t local_n_offsets = bfp_base + bfp_r;
+                for (ftt::dim_t bfp_i = 0; bfp_i < bfp_nt; ++bfp_i) {
+                    const ftt::dim_t bfp_local_m = bfp_t0 + bfp_i;
+                    ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, bfp_out[bfp_r * bfp_nt + bfp_i]);
+                }
+            }
+{% if call.local_n_capacity % 8 != 0 %}
+            } else {
+            const ftt::dim_t bfp_local_m = 0;
+            const unsigned char *bfp_rows[4];
+            bool bfp_active[4];
+            for (int bfp_r = 0; bfp_r < 4; ++bfp_r) {
+                const ftt::dim_t local_n_offsets = bfp_base + bfp_r;
+                bfp_active[bfp_r] = {{ call.n_mask | cppexpr }};
+                bfp_rows[bfp_r] = reinterpret_cast<const unsigned char *>(ftt_weight) + ({{ call.weight_row_offset | cppexpr }});
+            }
+            const ftt::dim_t bfp_stride = bfp_rows[1] - bfp_rows[0];
+            bool bfp_uniform = true;
+            for (int bfp_r = 0; bfp_r < 4; ++bfp_r)
+                bfp_uniform = bfp_uniform && bfp_active[bfp_r]
+                    && (bfp_r == 0 || bfp_rows[bfp_r] - bfp_rows[bfp_r - 1] == bfp_stride);
+            ftt::quantized::prefetch_bytes(bfp_rows[0] + ftt::quantized::prefetch_distance());
+            float bfp_out[4 * {{ tile_T }}];
+            if (bfp_uniform) {
+                ftt::quantized::relaxed_rows4<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+                    bfp_pairs, bfp_tile_tok, bfp_rows[0], bfp_stride, {{ call.k }}LL, bfp_out,
+                    static_cast<int>(bfp_nt));
+            } else {
+                for (int bfp_r = 0; bfp_r < 4; ++bfp_r) {
+                    if (!bfp_active[bfp_r]) continue;
+                    for (ftt::dim_t bfp_m0 = 0; bfp_m0 < bfp_nt; bfp_m0 += 8) {
+                        const int bfp_nt8 = static_cast<int>(std::min<ftt::dim_t>(8, bfp_nt - bfp_m0));
+                        float bfp_row_out[8];
+                        ftt::quantized::dot_tile<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}, 1>(
+                            bfp_tile_tok + bfp_m0, bfp_nt8, bfp_rows[bfp_r], 0, {{ call.k }}LL, bfp_row_out);
+                        for (int bfp_i = 0; bfp_i < bfp_nt8; ++bfp_i)
+                            bfp_out[bfp_r * bfp_nt + bfp_m0 + bfp_i] = bfp_row_out[bfp_i];
+                    }
+                }
+            }
+            for (int bfp_r = 0; bfp_r < 4; ++bfp_r) {
+                if (!bfp_active[bfp_r]) continue;
+                const ftt::dim_t local_n_offsets = bfp_base + bfp_r;
+                for (ftt::dim_t bfp_i = 0; bfp_i < bfp_nt; ++bfp_i) {
+                    const ftt::dim_t bfp_local_m = bfp_t0 + bfp_i;
+                    ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, bfp_out[bfp_r * bfp_nt + bfp_i]);
+                }
+            }
+            }
+{% endif %}
+        }
+    }
+    return;
+    }
+{% endif %}
+    // Shared prepared rows: a worker prepares the token rows of its tile (pool slots tile-local, arithmetic
+    // unchanged), and after the barrier every row-group pass reads any worker's rows through the shared pointers.
+    static ftt_prepared_t ftt_prepared[{{ call.local_m_capacity }}];
+    const ftt::dim_t ftt_tile = ({{ call.local_m_capacity }}LL + ftt_threads - 1) / ftt_threads;
+    const ftt::dim_t ftt_t_end = std::min<ftt::dim_t>((ftt_thread + 1) * ftt_tile, {{ call.local_m_capacity }}LL);
+    for (ftt::dim_t bfp_local_m = ftt_thread * ftt_tile; bfp_local_m < ftt_t_end; ++bfp_local_m) {
+        ftt_prepared[bfp_local_m] = ftt::quantized::prepare_slot<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+            {{ call.value_row | cppexpr }}, {{ call.k }}LL, bfp_local_m - ftt_thread * ftt_tile, ftt_tile);
+    }
+{{ entry.team_barrier() }}
+{% if call.local_n_capacity % 4 == 0 %}
+{% if call.weight_encoding in ("Q4_0", "Q8_0") and call.local_n_capacity % 8 == 0 %}
+    if (ftt::quantized::prefill_bf16()) {
+    // FTT_PREFILL_RELAXED=2: BF16 GEMM. The token rows packed once (row stride from the activation layout), then each
+    // group of 8 weight rows dequantized to bf16 once and multiplied against all tokens (BFMMLA).
+    const auto *bfp_row0 = [&] { const ftt::dim_t bfp_local_m = 0; return {{ call.value_row | cppexpr }}; }();
+    const ftt::dim_t bfp_source_stride = {{ call.local_m_capacity }}LL > 1
+        ? [&] { const ftt::dim_t bfp_local_m = 1; return ({{ call.value_row | cppexpr }}) - bfp_row0; }() : 0;
+    const uint16_t *bfp_packed = ftt::quantized::bf16_pack_tokens(bfp_row0, bfp_source_stride, {{ call.local_m_capacity }}LL,
+                                                                {{ call.k }}LL);
+{{ entry.static_loop("bfp_group8", call.local_n_capacity // 8) }}
+        const ftt::dim_t bfp_local_m = 0;
+        const unsigned char *bfp_rows[8];
+        bool bfp_ok = true;
+        for (int bfp_r = 0; bfp_r < 8; ++bfp_r) {
+            const ftt::dim_t local_n_offsets = bfp_group8 * 8 + bfp_r;
+            bfp_ok = bfp_ok && ({{ call.n_mask | cppexpr }});
+            bfp_rows[bfp_r] = reinterpret_cast<const unsigned char *>(ftt_weight) + ({{ call.weight_row_offset | cppexpr }});
+        }
+        const ftt::dim_t bfp_stride = bfp_rows[1] - bfp_rows[0];
+        for (int bfp_r = 2; bfp_r < 8; ++bfp_r)
+            bfp_ok = bfp_ok && bfp_rows[bfp_r] - bfp_rows[bfp_r - 1] == bfp_stride;
+        float bfp_out[8 * {{ call.local_m_capacity }}];
+        if (!bfp_ok || !ftt::quantized::bf16_rows8<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+                bfp_rows[0], bfp_stride, bfp_packed, {{ call.local_m_capacity }}LL, {{ call.k }}LL, bfp_out,
+                {{ call.local_m_capacity }}LL)) {
+            for (int bfp_r = 0; bfp_r < 8; ++bfp_r) {
+                const ftt::dim_t local_n_offsets = bfp_group8 * 8 + bfp_r;
+                if (!({{ call.n_mask | cppexpr }})) continue;
+                for (ftt::dim_t bfp_m0 = 0; bfp_m0 < {{ call.local_m_capacity }}LL; bfp_m0 += 8) {
+                    const int bfp_nt = static_cast<int>(std::min<ftt::dim_t>(8, {{ call.local_m_capacity }}LL - bfp_m0));
+                    const ftt_prepared_t *bfp_tile[8];
+                    for (int bfp_i = 0; bfp_i < bfp_nt; ++bfp_i)
+                        bfp_tile[bfp_i] = &ftt_prepared[bfp_m0 + bfp_i];
+                    float bfp_row_out[8];
+                    ftt::quantized::dot_tile<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}, 1>(
+                        bfp_tile, bfp_nt, bfp_rows[bfp_r], 0, {{ call.k }}LL, bfp_row_out);
+                    for (int bfp_i = 0; bfp_i < bfp_nt; ++bfp_i)
+                        bfp_out[bfp_r * {{ call.local_m_capacity }} + bfp_m0 + bfp_i] = bfp_row_out[bfp_i];
+                }
+            }
+        }
+        for (int bfp_r = 0; bfp_r < 8; ++bfp_r) {
+            const ftt::dim_t local_n_offsets = bfp_group8 * 8 + bfp_r;
+            if (!({{ call.n_mask | cppexpr }})) continue;
+            for (ftt::dim_t bfp_i = 0; bfp_i < {{ call.local_m_capacity }}LL; ++bfp_i) {
+                const ftt::dim_t bfp_local_m = bfp_i;
+                ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, bfp_out[bfp_r * {{ call.local_m_capacity }} + bfp_i]);
+            }
+        }
+    }
+    } else
+{% endif %}
+    if (ftt::quantized::prefill_relaxed()) {
+    // relaxed (FTT_PREFILL_RELAXED=1): the call's tokens interleaved per pair once, then 4 weight rows x all tokens
+    const ftt_prepared_t *bfp_all[{{ call.local_m_capacity }}];
+    for (ftt::dim_t bfp_i = 0; bfp_i < {{ call.local_m_capacity }}LL; ++bfp_i)
+        bfp_all[bfp_i] = &ftt_prepared[bfp_i];
+    const auto bfp_pairs = ftt::quantized::relaxed_tokens<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}, 4>(
+        bfp_all, {{ call.local_m_capacity }}, {{ call.k }}LL);
+{% set G = 8 if call.local_n_capacity % 8 == 0 else 4 %}
+    // v3 (8-row groups): each group's weight rows are decoded once per call, then applied to every token pair
+{{ entry.static_loop("bfp_group", call.local_n_capacity // G) }}
+        const ftt::dim_t bfp_local_m = 0;
+        const unsigned char *bfp_rows[{{ G }}];
+        bool bfp_active[{{ G }}];
+        for (int bfp_r = 0; bfp_r < {{ G }}; ++bfp_r) {
+            const ftt::dim_t local_n_offsets = bfp_group * {{ G }} + bfp_r;
+            bfp_active[bfp_r] = {{ call.n_mask | cppexpr }};
+            bfp_rows[bfp_r] = reinterpret_cast<const unsigned char *>(ftt_weight) + ({{ call.weight_row_offset | cppexpr }});
+        }
+        const ftt::dim_t bfp_stride = bfp_rows[1] - bfp_rows[0];
+        bool bfp_uniform = true;
+        for (int bfp_r = 0; bfp_r < {{ G }}; ++bfp_r)
+            bfp_uniform = bfp_uniform && bfp_active[bfp_r]
+                && (bfp_r == 0 || bfp_rows[bfp_r] - bfp_rows[bfp_r - 1] == bfp_stride);
+        ftt::quantized::prefetch_bytes(bfp_rows[0]  + ftt::quantized::prefetch_distance());
+        float bfp_out[{{ G }} * {{ call.local_m_capacity }}];
+        if (bfp_uniform) {
+            ftt::quantized::relaxed_rows{{ G }}<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}>(
+                bfp_pairs, bfp_all, bfp_rows[0], bfp_stride, {{ call.k }}LL, bfp_out, {{ call.local_m_capacity }});
+        } else {
+            for (int bfp_r = 0; bfp_r < {{ G }}; ++bfp_r) {
+                if (!bfp_active[bfp_r]) continue;
+                for (ftt::dim_t bfp_m0 = 0; bfp_m0 < {{ call.local_m_capacity }}LL; bfp_m0 += 8) {
+                    const int bfp_nt = static_cast<int>(std::min<ftt::dim_t>(8, {{ call.local_m_capacity }}LL - bfp_m0));
+                    float bfp_row_out[8];
+                    ftt::quantized::dot_tile<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}, 1>(
+                        bfp_all + bfp_m0, bfp_nt, bfp_rows[bfp_r], 0, {{ call.k }}LL, bfp_row_out);
+                    for (int bfp_i = 0; bfp_i < bfp_nt; ++bfp_i)
+                        bfp_out[bfp_r * {{ call.local_m_capacity }} + bfp_m0 + bfp_i] = bfp_row_out[bfp_i];
+                }
+            }
+        }
+        for (int bfp_r = 0; bfp_r < {{ G }}; ++bfp_r) {
+            if (!bfp_active[bfp_r]) continue;
+            const ftt::dim_t local_n_offsets = bfp_group * {{ G }} + bfp_r;
+            for (ftt::dim_t bfp_i = 0; bfp_i < {{ call.local_m_capacity }}LL; ++bfp_i) {
+                const ftt::dim_t bfp_local_m = bfp_i;
+                ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, bfp_out[bfp_r * {{ call.local_m_capacity }} + bfp_i]);
+            }
+        }
+    }
+    } else {
+{% endif %}
+{{ entry.static_loop("local_n_offsets", call.local_n_capacity) }} {
+        const ftt::dim_t bfp_local_m = 0;
+        if (!({{ call.n_mask | cppexpr }})) continue;
+        const auto *row = reinterpret_cast<const unsigned char *>(ftt_weight)
+            + ({{ call.weight_row_offset | cppexpr }});
+        ftt::quantized::prefetch_bytes(row  + ftt::quantized::prefetch_distance());
+        // up to 8 token rows per pass: each weight block is decoded once for all of them (same results as dot())
+        for (ftt::dim_t bfp_m0 = 0; bfp_m0 < {{ call.local_m_capacity }}LL; bfp_m0 += 8) {
+            const int bfp_nt = static_cast<int>(std::min<ftt::dim_t>(8, {{ call.local_m_capacity }}LL - bfp_m0));
+            const ftt_prepared_t *bfp_tile[8];
+            for (int bfp_i = 0; bfp_i < bfp_nt; ++bfp_i)
+                bfp_tile[bfp_i] = &ftt_prepared[bfp_m0 + bfp_i];
+            float bfp_out[8];
+            ftt::quantized::dot_tile<ftt::quantized::encoding::{{ call.weight_encoding.lower() }}, 1>(
+                bfp_tile, bfp_nt, row, 0, {{ call.k }}LL, bfp_out);
+            for (int bfp_i = 0; bfp_i < bfp_nt; ++bfp_i) {
+                const ftt::dim_t bfp_local_m = bfp_m0 + bfp_i;
+                ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, bfp_out[bfp_i]);
+            }
+        }
+    }
+{% if call.local_n_capacity % 4 == 0 %}
+    }
+{% endif %}
+{% endif %}
+}
+{% endif %}
+{% endfor %}

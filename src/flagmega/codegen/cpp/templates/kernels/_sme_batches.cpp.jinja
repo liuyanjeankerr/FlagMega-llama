@@ -5,6 +5,61 @@
    walk exactly, including any original independent accumulator streams. #}
 {# Keep each projection's descriptor selected for the whole batch, while
    preserving old-batch-before-new-batch FIFO order. #}
+{% if platform == "cpu" %}
+{# The SME staging exists to emulate the device's asynchronous copy engine:
+   a parked 1 KB copy per group plus three warp rendezvous per batch
+   iteration, all overhead the CPU does not have a counterpart for.  On the
+   CPU every lane only reads its own 16-byte slice of each staged block, so
+   reading that slice directly from the weight yields the same bytes with no
+   copy and no rendezvous.  Iteration j consumes group
+   `j * batch * concurrency + u * concurrency`; the staged copy for group g
+   read source element `g * stride`, so the direct element address is
+   `source + g * stride + run` -- identical elements, identical
+   accumulation order (u ascending, dot pairs ascending), identical
+   partial-stream indexing, hence bitwise-identical results. #}
+{% if sme_partial_streams | default(0) %}
+    float ftt_sme_partial[{{ sme_partial_streams }}] = {};
+{% endif %}
+    for (ftt::dim_t ftt_sme_group = 0;
+         ftt_sme_group < {{ sme_groups }}LL;
+         ftt_sme_group += {{ sme_batch * sme_concurrency }}LL) {
+        ftt::bf16_run_t<{{ chunk }}> ftt_sme_act[{{ sme_batch }}];
+        FTT_UNROLL
+        for (int ftt_sme_u = 0; ftt_sme_u < {{ sme_batch }}; ++ftt_sme_u) {
+            ftt_sme_act[ftt_sme_u] = ftt::{{ run_load }}<{{ chunk }}>(
+                {{ sme_act }} + ftt_sme_u * {{ sme_concurrency * sme_lane }}LL);
+        }
+        {{ sme_act }} += {{ sme_batch * sme_concurrency * sme_lane }}LL;
+        FTT_UNROLL
+        for (int ftt_sme_u = 0; ftt_sme_u < {{ sme_batch }}; ++ftt_sme_u) {
+{% for projection in range(sme_projections) %}
+            const auto ftt_sme_w{{ projection }} = ftt::{{ run_load }}<{{ chunk }}>(
+                reinterpret_cast<const ftt::bfloat16_t *>(
+                    ftt::arch::sme_source_ptr({{ sme_sources[projection] }}))
+                + (ftt_sme_group + {{ sme_goff }}
+                   + ftt_sme_u * {{ sme_concurrency }}LL) * {{ sme_stride }}
+                + {{ sme_run }});
+{% endfor %}
+{% if sme_partial_streams | default(0) %}
+            float ftt_sme_step = 0.0f;
+{% endif %}
+{% for projection in range(sme_projections) %}
+{% set accumulator = "ftt_sme_step" if sme_partial_streams | default(0) else sme_accumulators[projection] %}
+            {{ accumulator }} = ftt::dot_run(
+                ftt_sme_w{{ projection }}, ftt_sme_act[ftt_sme_u], {{ accumulator }});
+{% endfor %}
+{% if sme_partial_streams | default(0) %}
+            ftt_sme_partial[(ftt_sme_group / {{ sme_concurrency }}LL + ftt_sme_u)
+                            % {{ sme_partial_streams }}] += ftt_sme_step;
+{% endif %}
+        }
+    }
+{% if sme_partial_streams | default(0) %}
+    FTT_UNROLL
+    for (int ftt_sme_s = 0; ftt_sme_s < {{ sme_partial_streams }}; ++ftt_sme_s)
+        {{ sme_accumulators[0] }} += ftt_sme_partial[ftt_sme_s];
+{% endif %}
+{% else %}
     if ({{ sme_issuer_lane }} == 0) {
 {% for bi in range(2) %}
 {% for projection in range(sme_projections) %}
@@ -17,8 +72,14 @@
 {% endfor %}
 {% endfor %}
 {% endfor %}
-        ftt::arch::sme_wait_pending<{{ sme_batch * sme_projections }}>();
     }
+{# The wait is issued by every lane of the warp, not just the copy issuer: a
+       warp consuming its own tile relies on warp-synchronous ordering on the
+       device, and the CPU emulation implements that ordering as a warp-wide
+       rendezvous here.  On the device a non-issuing lane's FIFO is empty, so
+       the wait is a no-op for it -- moving it out of the issuer guard is
+       semantically free there and required on the host. #}
+        ftt::arch::sme_wait_pending<{{ sme_batch * sme_projections }}>();
 {% if sme_partial_streams | default(0) %}
     float ftt_sme_partial[{{ sme_partial_streams }}] = {};
 {% endif %}
@@ -43,15 +104,11 @@
 {% if sme_partial_streams | default(0) %}
             float ftt_sme_step = 0.0f;
 {% endif %}
-            FTT_UNROLL
-            for (int ftt_sme_pair = 0; ftt_sme_pair < {{ chunk // 2 }}; ++ftt_sme_pair) {
 {% for projection in range(sme_projections) %}
 {% set accumulator = "ftt_sme_step" if sme_partial_streams | default(0) else sme_accumulators[projection] %}
-                {{ accumulator }} = ftt::dot2_step(
-                    ftt_sme_w{{ projection }}, ftt_sme_act[ftt_sme_u],
-                    ftt_sme_pair, {{ accumulator }});
+            {{ accumulator }} = ftt::dot_run(
+                ftt_sme_w{{ projection }}, ftt_sme_act[ftt_sme_u], {{ accumulator }});
 {% endfor %}
-            }
 {% if sme_partial_streams | default(0) %}
             ftt_sme_partial[(ftt_sme_group / {{ sme_concurrency }}LL + ftt_sme_u)
                             % {{ sme_partial_streams }}] += ftt_sme_step;
@@ -69,9 +126,9 @@
 {% if not sme_group_copy | default(false) %}                    * {{ sme_stride }} * 2LL{% endif %});
 {% endfor %}
 {% endfor %}
-            ftt::arch::sme_wait_pending<{{ sme_batch * sme_projections }}>();
-
         }
+        ftt::arch::sme_wait_pending<{{ sme_batch * sme_projections }}>();
+
         ftt_sme_batch_slot = ftt_sme_next;
     }
     {
@@ -94,21 +151,17 @@
 {% if sme_partial_streams | default(0) %}
             float ftt_sme_step = 0.0f;
 {% endif %}
-            FTT_UNROLL
-            for (int ftt_sme_pair = 0; ftt_sme_pair < {{ chunk // 2 }}; ++ftt_sme_pair) {
 {% for projection in range(sme_projections) %}
 {% set accumulator = "ftt_sme_step" if sme_partial_streams | default(0) else sme_accumulators[projection] %}
-                {{ accumulator }} = ftt::dot2_step(
-                    ftt_sme_w{{ projection }}, ftt_sme_act[ftt_sme_u],
-                    ftt_sme_pair, {{ accumulator }});
+            {{ accumulator }} = ftt::dot_run(
+                ftt_sme_w{{ projection }}, ftt_sme_act[ftt_sme_u], {{ accumulator }});
 {% endfor %}
-            }
 {% if sme_partial_streams | default(0) %}
             ftt_sme_partial[(ftt_sme_group / {{ sme_concurrency }}LL + ftt_sme_u)
                             % {{ sme_partial_streams }}] += ftt_sme_step;
 {% endif %}
         }
-        if ({{ sme_issuer_lane }} == 0) ftt::arch::sme_wait_pending<0>();
+        ftt::arch::sme_wait_pending<0>();
         ftt_sme_batch_slot = ftt_sme_next;
     }
     {
@@ -131,15 +184,11 @@
 {% if sme_partial_streams | default(0) %}
             float ftt_sme_step = 0.0f;
 {% endif %}
-            FTT_UNROLL
-            for (int ftt_sme_pair = 0; ftt_sme_pair < {{ chunk // 2 }}; ++ftt_sme_pair) {
 {% for projection in range(sme_projections) %}
 {% set accumulator = "ftt_sme_step" if sme_partial_streams | default(0) else sme_accumulators[projection] %}
-                {{ accumulator }} = ftt::dot2_step(
-                    ftt_sme_w{{ projection }}, ftt_sme_act[ftt_sme_u],
-                    ftt_sme_pair, {{ accumulator }});
+            {{ accumulator }} = ftt::dot_run(
+                ftt_sme_w{{ projection }}, ftt_sme_act[ftt_sme_u], {{ accumulator }});
 {% endfor %}
-            }
 {% if sme_partial_streams | default(0) %}
             ftt_sme_partial[(ftt_sme_group / {{ sme_concurrency }}LL + ftt_sme_u)
                             % {{ sme_partial_streams }}] += ftt_sme_step;
@@ -152,3 +201,4 @@
     for (int ftt_sme_s = 0; ftt_sme_s < {{ sme_partial_streams }}; ++ftt_sme_s)
         {{ sme_accumulators[0] }} += ftt_sme_partial[ftt_sme_s];
 {% endif %}
+{% endif %}{# platform cpu #}

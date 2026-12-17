@@ -548,6 +548,18 @@ class GGUFCheckpoint:
     """
 
     _QWEN_PREFIX = "model.language_model."
+    # GGUF architecture -> Hugging Face tensor namespace (self.arch / self._prefix)
+    _ARCHITECTURES = {
+        "qwen35": "model.language_model.",
+        "qwen35moe": "model.language_model.",
+        "qwen3next": "model.language_model.",
+        "qwen3": "model.",
+        "dflash": "",
+        # Qwen4 keeps the raw GGUF names (blk.N.*): its hyper-connection, PLE and
+        # indexer tensors have no Hugging Face twin in this importer, and its norm
+        # weights are GGML multipliers (no zero-centred HF rewrite).
+        "qwen4exp": "",
+    }
     _QUANTIZED = frozenset({
         "Q4_0",
         "Q4_1",
@@ -557,8 +569,15 @@ class GGUFCheckpoint:
         "Q8_1",
         "Q2_K",
         "Q3_K",
+        "Q3_K_S",
+        "Q3_K_M",
+        "Q3_K_L",
         "Q4_K",
+        "Q4_K_S",
+        "Q4_K_M",
         "Q5_K",
+        "Q5_K_S",
+        "Q5_K_M",
         "Q6_K",
         "Q8_K",
         "IQ2_XXS",
@@ -595,13 +614,21 @@ class GGUFCheckpoint:
         self._raw = {tensor.name: tensor for tensor in self._reader.tensors}
         if not self._raw:
             raise ImporterError(f"GGUF checkpoint {self.path} contains no tensors.")
+        self.arch = str(self._metadata("general.architecture", ""))
+        if self.arch not in self._ARCHITECTURES:
+            raise ImporterError(f"GGUF checkpoint architecture {self.arch!r} is not supported; "
+                                f"expected one of {sorted(self._ARCHITECTURES)}.")
+        self._prefix = self._ARCHITECTURES[self.arch]
         self._aliases = self._build_aliases()
         self._virtual_scales: dict[str, str] = {}
         for canonical, raw in self._aliases.items():
             if not canonical.endswith(".weight") or canonical.endswith("embed_tokens.weight"):
                 continue
             raw_tensor = self._raw.get(raw)
-            if raw_tensor is not None and str(raw_tensor.tensor_type.name) in self._QUANTIZED:
+            if (raw_tensor is not None and str(raw_tensor.tensor_type.name) in self._QUANTIZED
+                    and len(tuple(raw_tensor.shape)) == 2):
+                # Virtual scales describe 128x128 matrix blocks only; packed
+                # expert banks (3D tensors) have no virtual scale twin.
                 self._virtual_scales[canonical[:-len("weight")] + "weight_scale_inv"] = canonical
         self._infos: dict[str, TensorInfo] = {}
         self._config = self._build_config()
@@ -689,7 +716,17 @@ class GGUFCheckpoint:
         import numpy as np
         values = np.asarray(tensor.data)
         if str(tensor.tensor_type.name) == "BF16":
+            # gguf-py exposes BF16 payload as raw bytes; reinterpret pairs of
+            # bytes as the stored uint16 before widening to float32.
+            values = np.asarray(values).view(np.uint8).view(np.uint16)
             values = (values.astype(np.uint32) << 16).view(np.float32)
+        if self.arch == "qwen4exp" and key.endswith(".ssm_a"):
+            # qwen4exp stores ssm_a = -exp(A_log); the recurrent core expects
+            # A_log so that decay = exp(-exp(A_log) * softplus(alpha + dt_bias)).
+            # Qwen4 RMSNorm gammas are direct multipliers, so no norm is shifted.
+            if not np.all(values < 0):
+                raise ImporterError(f"GGUF SSM decay {key!r} must be strictly negative.")
+            values = np.log(-values)
         if key in self._aliases and self._config["model_type"] != "qwen3":
             # GGML stores the actual decay coefficient and RMS multiplier;
             # HF's semantic graph expects A_log and a zero-centred norm weight.
@@ -698,7 +735,9 @@ class GGUFCheckpoint:
                 if not np.all(values < 0):
                     raise ImporterError(f"GGUF SSM decay {key!r} must be strictly negative.")
                 values = np.log(-values)
-            elif key.endswith("norm.weight") and not key.endswith("linear_attn.norm.weight"):
+            elif (self.arch != "qwen3" and key.endswith("norm.weight")
+                  and not key.endswith("linear_attn.norm.weight")):
+                # Qwen3.5/3-Next RMSNorm scales by (1 + weight); Qwen3 uses the raw weight.
                 values = values - 1.0
         # Scalar metadata is the only GGUF payload materialized by the loader;
         # copy the read-only memmap before handing it to PyTorch so callers do
@@ -757,8 +796,13 @@ class GGUFCheckpoint:
             return self._build_qwen3_config()
         if arch == "dflash":
             return self._build_dflash_config()
+        if arch == "qwen35moe":
+            return self._build_qwen35moe_config()
+        if arch == "qwen4exp":
+            return self._build_qwen4exp_config()
         if arch not in {"qwen35", "qwen3next"}:
-            raise ImporterError(f"Unsupported GGUF checkpoint architecture {arch!r}; expected qwen3, qwen35, qwen3next or dflash.")
+            raise ImporterError(f"Unsupported GGUF checkpoint architecture {arch!r}; expected qwen3, qwen35, qwen35moe, "
+                                "qwen3next, qwen4exp or dflash.")
         hidden = _gguf_positive_int(self._metadata(f"{arch}.embedding_length"), "embedding_length")
         intermediate = _gguf_positive_int(self._metadata(f"{arch}.feed_forward_length"), "feed_forward_length")
         layers = _gguf_positive_int(self._metadata(f"{arch}.block_count"), "block_count")
@@ -843,6 +887,173 @@ class GGUFCheckpoint:
             },
         }
 
+    def _build_qwen35moe_config(self) -> dict[str, Any]:
+        arch = self.arch
+        hidden = _gguf_positive_int(self._metadata(f"{arch}.embedding_length"), "embedding_length")
+        experts = _gguf_positive_int(self._metadata(f"{arch}.expert_count"), "expert_count")
+        used = _gguf_positive_int(self._metadata(f"{arch}.expert_used_count"), "expert_used_count")
+        moe_intermediate = _gguf_positive_int(self._metadata(f"{arch}.expert_feed_forward_length"),
+                                              "expert_feed_forward_length")
+        shared_intermediate = _gguf_positive_int(
+            self._metadata(f"{arch}.expert_shared_feed_forward_length", moe_intermediate),
+            "expert_shared_feed_forward_length")
+        layers = _gguf_positive_int(self._metadata(f"{arch}.block_count"), "block_count")
+        inner = _gguf_positive_int(self._metadata(f"{arch}.ssm.inner_size"), "ssm.inner_size")
+        key_heads = _gguf_positive_int(self._metadata(f"{arch}.ssm.group_count"), "ssm.group_count")
+        value_dim = inner
+        # Same QKV geometry contract as the dense hybrid archs: layer 0 is a
+        # GDN layer and carries [2 * key_dim + value_dim, hidden].
+        qkv = self._raw.get("blk.0.attn_qkv.weight")
+        if qkv is None:
+            raise ImporterError("GGUF checkpoint is missing blk.0.attn_qkv.weight.")
+        qkv_out = int(qkv.shape[1])
+        if (qkv_out - value_dim) % 2:
+            raise ImporterError("GGUF QKV output must contain equally sized query and key projections.")
+        key_dim = (qkv_out - value_dim) // 2
+        if key_dim <= 0 or key_dim % key_heads:
+            raise ImporterError("GGUF Qwen3.5 MoE QKV shape is incompatible with ssm.group_count.")
+        key_head_dim = key_dim // key_heads
+        value_heads = _gguf_positive_int(
+            self._metadata(f"{arch}.ssm.time_step_rank", value_dim // key_head_dim),
+            "ssm.time_step_rank",
+        )
+        if value_dim % value_heads:
+            raise ImporterError("GGUF SSM inner size must divide into complete value heads.")
+        layers -= int(self._metadata(f"{arch}.nextn_predict_layers", 0))
+        if layers <= 0:
+            raise ImporterError("GGUF checkpoint must contain at least one decoder layer beyond MTP.")
+        interval = _gguf_positive_int(self._metadata(f"{arch}.full_attention_interval", 4), "full_attention_interval")
+        vocab = self._metadata("tokenizer.ggml.tokens")
+        vocab_size = len(vocab) if isinstance(vocab, list) else int(self._raw["token_embd.weight"].shape[1])
+        text = {
+            "layer_types": ["full_attention" if (i + 1) % interval == 0 else "linear_attention" for i in range(layers)],
+            "vocab_size": vocab_size,
+            "num_hidden_layers": layers,
+            "hidden_size": hidden,
+            "intermediate_size": moe_intermediate,
+            "moe_intermediate_size": moe_intermediate,
+            "shared_expert_intermediate_size": shared_intermediate,
+            "num_experts": experts,
+            "num_experts_per_tok": used,
+            "linear_num_key_heads": key_heads,
+            "linear_num_value_heads": value_heads,
+            "linear_key_head_dim": key_head_dim,
+            "linear_value_head_dim": value_dim // value_heads,
+            "linear_conv_kernel_dim":
+            _gguf_positive_int(self._metadata(f"{arch}.ssm.conv_kernel"), "ssm.conv_kernel"),
+            "rms_norm_eps":
+            float(self._metadata(f"{arch}.attention.layer_norm_rms_epsilon", 1e-6)),
+            "pad_token_id": self._metadata("tokenizer.ggml.padding_token_id"),
+            "num_attention_heads": self._metadata(f"{arch}.attention.head_count"),
+            "num_key_value_heads": self._metadata(f"{arch}.attention.head_count_kv"),
+            "head_dim": self._metadata(f"{arch}.attention.key_length"),
+            "rope_theta": self._metadata(f"{arch}.rope.freq_base", 10000000.0),
+            "partial_rotary_factor":
+            float(self._metadata(f"{arch}.rope.dimension_count", 64)) /
+            int(self._metadata(f"{arch}.attention.key_length", 256)),
+            "tie_word_embeddings": "output.weight" not in self._raw,
+        }
+        return {
+            "model_type": "qwen3_5_moe",
+            "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+            "text_config": text,
+            "quantization_config": {
+                "quant_method": "gguf",
+                "activation_scheme": "native",
+                "fmt": "/".join(sorted({str(t.tensor_type.name) for t in self._raw.values()
+                                        if str(t.tensor_type.name) in GGUFCheckpoint._QUANTIZED})),
+            },
+            "gguf": {"path": self.path.name, "architecture": arch, "value_head_order": "tiled"},
+        }
+
+    def _build_qwen4exp_config(self) -> dict[str, Any]:
+        """llama.cpp's qwen4exp metadata, kept in GGUF terms (docs/arm-cpu/QWEN4_35B_A3B_SPEC.md)."""
+        arch = self.arch
+
+        def meta(name, default=None):
+            return self._metadata(f"{arch}.{name}", default)
+
+        def positive(name, default=None):
+            return _gguf_positive_int(meta(name, default), name)
+
+        def int_list(name):
+            value = meta(name)
+            if not isinstance(value, (list, tuple)) or any(type(x) is not int or x < 0 for x in value):
+                raise ImporterError(f"GGUF metadata {arch}.{name} must be a list of nonnegative integers.")
+            return tuple(value)
+
+        blocks = positive("block_count")
+        mtp = int(meta("nextn_predict_layers", 0))
+        layers = blocks - mtp
+        if layers <= 0:
+            raise ImporterError("GGUF Qwen4 checkpoint must contain at least one decoder layer beyond MTP.")
+        recurrent = meta("attention.recurrent_layers")
+        if not isinstance(recurrent, (list, tuple)) or len(recurrent) != blocks:
+            raise ImporterError("GGUF Qwen4 attention.recurrent_layers must describe every block.")
+        compress = int_list("attention.compress_ratios")
+        if len(compress) != blocks:
+            raise ImporterError("GGUF Qwen4 attention.compress_ratios must describe every block.")
+        embedding = self._raw.get("token_embd.weight")
+        if embedding is None or len(embedding.shape) != 2:
+            raise ImporterError("GGUF Qwen4 checkpoint requires a token_embd.weight matrix.")
+        vocab = self._metadata("tokenizer.ggml.tokens")
+        table = self._raw.get("per_layer_token_embd.weight")
+        sections = int_list("rope.dimension_sections")
+        text = {
+            "num_hidden_layers": layers,
+            "num_mtp_layers": mtp,
+            "layer_types": ["linear_attention" if recurrent[i] else "full_attention" for i in range(layers)],
+            "compress_ratios": list(compress[:layers]),
+            "vocab_size": len(vocab) if isinstance(vocab, list) else int(embedding.shape[1]),
+            "hidden_size": positive("embedding_length"),
+            "num_attention_heads": positive("attention.head_count"),
+            "num_key_value_heads": positive("attention.head_count_kv"),
+            "head_dim": positive("attention.key_length"),
+            "value_head_dim": positive("attention.value_length"),
+            "rotary_dim": positive("rope.dimension_count"),
+            "rope_sections": list(sections),
+            "rope_theta": float(meta("rope.freq_base", 10000000.0)),
+            "rms_norm_eps": float(meta("attention.layer_norm_rms_epsilon", 1e-6)),
+            "num_experts": positive("expert_count"),
+            "num_experts_per_tok": positive("expert_used_count"),
+            "moe_intermediate_size": positive("expert_feed_forward_length"),
+            "shared_expert_intermediate_size": positive("expert_shared_feed_forward_length"),
+            "linear_conv_kernel_dim": positive("ssm.conv_kernel"),
+            "linear_key_head_dim": positive("ssm.state_size"),
+            "linear_num_key_heads": positive("ssm.group_count"),
+            "linear_num_value_heads": positive("ssm.time_step_rank"),
+            "linear_inner_size": positive("ssm.inner_size"),
+            "hyper_connections": positive("hyper_connection.count"),
+            "hyper_connection_rank": positive("hyper_connection.low_rank"),
+            "indexer_heads": positive("attention.indexer.head_count"),
+            "indexer_head_dim": positive("attention.indexer.key_length"),
+            "indexer_top_k": positive("attention.indexer.top_k"),
+            "ple_layers": list(int_list("ple.layers")),
+            "ple_ngram_size": positive("ple.ngram_size"),
+            "ple_heads_per_ngram": positive("ple.heads_per_ngram"),
+            "ple_conv_kernel": positive("ple.conv_kernel"),
+            "ple_head_dim": positive("embedding_length_per_layer_input"),
+            "ple_layer_multipliers": list(int_list("ple.layer_multipliers")),
+            "ple_head_offsets": list(int_list("ple.head_offsets")),
+            "ple_head_vocab_sizes": list(int_list("ple.head_vocab_sizes")),
+            "ple_eos_token_id": int(meta("ple.eos_token_id")),
+            "ple_image_token_id": meta("ple.image_token_id"),
+            "ple_table_rows": None if table is None else int(table.shape[1]),
+            "tie_word_embeddings": "output.weight" not in self._raw,
+        }
+        return {
+            "model_type": "qwen4",
+            "architectures": ["Qwen4ForConditionalGeneration"],
+            "text_config": text,
+            "quantization_config": {
+                "quant_method": "gguf",
+                "activation_scheme": "native",
+                "fmt": "/".join(sorted({str(t.tensor_type.name) for t in self._raw.values()
+                                        if str(t.tensor_type.name) in GGUFCheckpoint._QUANTIZED})),
+            },
+            "gguf": {"path": self.path.name, "architecture": arch, "value_head_order": "tiled"},
+        }
+
     def _build_qwen3_config(self) -> dict[str, Any]:
         def positive(name, default=None):
             return _gguf_positive_int(self._metadata("qwen3." + name, default), name)
@@ -855,6 +1066,8 @@ class GGUFCheckpoint:
             raise ImporterError("GGUF Qwen3 attention heads must be divisible by KV heads.")
         if positive("attention.value_length", head_dim) != head_dim:
             raise ImporterError("GGUF Qwen3 key and value head dimensions must match.")
+        if positive("rope.dimension_count", head_dim) != head_dim:
+            raise ImporterError("Qwen3 GGUF must apply RoPE to the complete head dimension.")
         embedding = self._raw.get("token_embd.weight")
         if embedding is None or len(embedding.shape) != 2 or int(embedding.shape[0]) != hidden:
             raise ImporterError("GGUF Qwen3 token embedding must be a matrix with embedding_length columns.")
@@ -915,8 +1128,8 @@ class GGUFCheckpoint:
 
     def _build_aliases(self) -> dict[str, str]:
         aliases: dict[str, str] = {}
-        if self._metadata("general.architecture") == "dflash":
-            return aliases  # DFlash norms are GGML multipliers, not Qwen zero-centred HF weights.
+        if self._metadata("general.architecture") in ("dflash", "qwen4exp"):
+            return aliases  # GGML multiplier norms and raw GGUF names, not Qwen zero-centred HF weights.
         prefix = "model." if self._metadata("general.architecture") == "qwen3" else self._QWEN_PREFIX
         for raw in self._raw:
             if raw == "output.weight":
@@ -966,6 +1179,14 @@ class GGUFCheckpoint:
                 "nextn.shared_head_norm.weight": "nextn.shared_head_norm.weight",
                 "nextn.embed_tokens.weight": "nextn.embed_tokens.weight",
                 "nextn.shared_head_head.weight": "nextn.shared_head_head.weight",
+                "ffn_gate_inp.weight": "mlp.gate.weight",
+                "ffn_gate_inp_shexp.weight": "mlp.shared_expert_gate.weight",
+                "ffn_gate_exps.weight": "mlp.experts.gate_proj.weight",
+                "ffn_up_exps.weight": "mlp.experts.up_proj.weight",
+                "ffn_down_exps.weight": "mlp.experts.down_proj.weight",
+                "ffn_gate_shexp.weight": "mlp.shared_expert.gate_proj.weight",
+                "ffn_up_shexp.weight": "mlp.shared_expert.up_proj.weight",
+                "ffn_down_shexp.weight": "mlp.shared_expert.down_proj.weight",
             }
             mapped = names.get(tail)
             if mapped is not None:

@@ -226,7 +226,7 @@ def _decompose_paged_attention(module: IRModule, target: Target) -> IRModule:
     # The split count is a property of the attention work (context geometry and
     # the GQA group), not of the mesh shape; the mesh only says which split
     # counts are expressible.
-    ntt = backend_for(module) == "ntt"
+    ntt = backend_for(module, target=target) == "ntt"
     decompose_paged_attention_rule = _ntt_decompose_paged_attention_rule if ntt else _ftt_decompose_paged_attention_rule
     paged_attention_split_plan = _ntt_paged_attention_split_plan if ntt else _ftt_paged_attention_split_plan
     paged_attention_work = _ntt_paged_attention_work if ntt else _ftt_paged_attention_work

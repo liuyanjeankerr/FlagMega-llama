@@ -1,0 +1,51 @@
+// flagmega-kernel: ple_convolution/persistent platform=cpu_worker
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% if render_calls is defined %}
+{% for call in render_calls %}
+{% if call.family == "ple_convolution" and call.variant == "persistent" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates(worker=true) }}
+{{ entry.worker_identity() }}
+    auto *const ftt_ple_normalized = {{ call.normalized | cppexpr }};
+    auto *const ftt_ple_state = {{ call.state | cppexpr }};
+    auto *const ftt_ple_weight = {{ call.weight | cppexpr }};
+    auto *const ftt_ple_result = {{ call.result | cppexpr }};
+    // Each worker owns a contiguous, 8-aligned range of channels and walks the
+    // tokens outermost: a token's channels are contiguous in the normalized
+    // input and the result, while the state interleaves a stride between the
+    // history rows of one channel.
+    const ftt::dim_t ftt_ple_span = (({{ call.local_capacity }}LL + ftt_threads - 1) / ftt_threads + 7) / 8 * 8;
+    const ftt::dim_t ftt_ple_begin = ftt_thread * ftt_ple_span;
+    const ftt::dim_t ftt_ple_end = ftt_ple_begin + ftt_ple_span < {{ call.local_capacity }}LL
+        ? ftt_ple_begin + ftt_ple_span : {{ call.local_capacity }}LL;
+    const ftt::dim_t ftt_ple_state_stride = {{ call.state_history_stride }}LL;
+    for (ftt::dim_t token_index = 0; token_index < {{ call.tokens }}LL; ++token_index)
+    for (ftt::dim_t local_channels = ftt_ple_begin; local_channels < ftt_ple_end; ++local_channels) {
+        if (!(local_channels < ({{ call.active_channels | cppexpr }})) || !({{ call.writer_active | cppexpr }})) continue;
+        const ftt::dim_t weight_base = {{ call.weight_offset | cppexpr }};
+        const ftt::dim_t state_base = {{ call.state_base | cppexpr }};
+        const float current = ftt::to_float(ftt_ple_normalized[{{ call.source_offset | cppexpr }}]);
+        float accumulator = 0.0f;
+        // Tap k is the value k * dilation tokens back; the last tap is the
+        // current token's normalized input.
+        for (ftt::dim_t tap = 0; tap < {{ call.kernel }}LL; ++tap) {
+            const float coefficient = ftt::to_float(ftt_ple_weight[weight_base + tap * {{ call.weight_kernel_stride }}LL]);
+            if (tap + 1 == {{ call.kernel }}LL)
+                accumulator = __builtin_fmaf(current, coefficient, accumulator);
+            else {
+                const ftt::dim_t history_index = tap * {{ call.dilation }}LL;
+                const float old = ftt::to_float(ftt_ple_state[state_base + history_index * ftt_ple_state_stride]);
+                accumulator = __builtin_fmaf(old, coefficient, accumulator);
+            }
+        }
+        // The state shifts by one row per token and appends the current value.
+        for (ftt::dim_t history_index = 0; history_index + 1 < {{ call.history }}LL; ++history_index)
+            ftt_ple_state[state_base + history_index * ftt_ple_state_stride] =
+                ftt_ple_state[state_base + (history_index + 1) * ftt_ple_state_stride];
+        ftt_ple_state[state_base + {{ (call.history - 1) * 1 }}LL * ftt_ple_state_stride] = ftt::store_as(ftt_ple_state, current);
+        ftt_ple_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_ple_result, ftt::silu(accumulator));
+    }
+}
+{% endif %}
+{% endfor %}
+{% endif %}

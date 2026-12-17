@@ -18,12 +18,16 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
    silently reads garbage. #}
 {% if shared_arena_reuse | default(false) %}
     auto *const ftt_norm_partial = reinterpret_cast<float *>(_ftt_sme_arena);
+{% elif platform == "cpu" %}
+    auto *const ftt_norm_partial = ftt::arch::cpu_shared<float, {{ warps }}>();
 {% else %}
     __shared__ float ftt_norm_partial[{{ warps }}];
 {% endif %}
 {% if call.use_mean %}
 {% if shared_arena_reuse | default(false) %}
     auto *const ftt_norm_mean_partial = reinterpret_cast<float *>(_ftt_sme_arena) + {{ warps }};
+{% elif platform == "cpu" %}
+    auto *const ftt_norm_mean_partial = ftt::arch::cpu_shared<float, {{ warps }}>() + {{ warps }};
 {% else %}
     __shared__ float ftt_norm_mean_partial[{{ warps }}];
 {% endif %}
@@ -35,6 +39,28 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         float norm_sum = 0.0f;
 {% endif %}
         auto *const ftt_source = {{ call.source | cppexpr }};
+{% if platform == "cpu" and not call.use_mean %}
+        if (ftt_thread == 0) {
+            auto norm_reduce_value_at =
+                [&](ftt::dim_t norm_reduction_offsets) -> float {
+                if (!({{ call.source_active | cppexpr }})) {
+                    return 0.0f;
+                }
+                return ftt::to_float(
+                    ftt_source[{{ call.source_offset | cppexpr }}]);
+            };
+            const float norm_square_sum = ftt::cpu_cascade_sum_squares(
+                {{ call.reduction_capacity }}LL, norm_reduce_value_at);
+            if (({{ call.outer_active | cppexpr }})
+                && ({{ call.writer_active | cppexpr }})) {
+                auto *const ftt_result = {{ call.result | cppexpr }};
+                ftt_result[{{ call.result_offsets[0] | cppexpr }}] =
+                    ftt::store_as(ftt_result, norm_square_sum);
+            }
+        }
+        ftt::arch::cta_sync();
+        continue;
+{% endif %}
 {{ entry.strided_loop("norm_reduction_offsets", call.reduction_capacity) }} {
             if (!({{ call.source_active | cppexpr }})) {
                 continue;

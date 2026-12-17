@@ -22,6 +22,9 @@ from .sampling import SamplingConfig
 def create_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifact", type=Path, required=True)
+    parser.add_argument("--prefill-artifact", type=Path,
+                        help="Artifact compiled for a fixed token chunk; whole chunks of an uncached prompt "
+                             "skip the one-token scan")
     parser.add_argument("--checkpoint", type=Path, required=True, help="Local tokenizer/config checkpoint; weights come from artifact")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("-c", "--ctx-size", type=int)
@@ -43,18 +46,33 @@ def create_parser():
     parser.add_argument("--ignore-eos", action="store_true", help="Raw completion only, useful for fixed-length measurements")
     parser.add_argument("--cuda-graph", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--warmups", type=int, default=3)
-    parser.add_argument("--threads", type=int, default=1)
+    parser.add_argument("--workers", type=int,
+                        help="cpu-worker/v1 team size; defaults to the Artifact's compiled team")
+    parser.add_argument("--threads", type=int,
+                        help="PyTorch intra-op threads for host-side work (default 1); "
+                             "on a CPU Artifact without --workers, values above 1 select the worker team")
     parser.add_argument("--show-timings", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--metrics-file", type=Path, help="New JSONL file containing load information and per-turn metrics/tokens")
     return parser
+
+
+def thread_options(threads, workers, cpu):
+    """Split the CLI thread options into (torch intra-op threads, worker count)."""
+
+    if workers is None and cpu and threads > 1:
+        # `--threads N` alone keeps its documented CPU meaning of a worker team.
+        return 1, threads
+    return threads, workers
 
 
 def main(argv=None):
     parser = create_parser()
     args = parser.parse_args(argv)
     sampling = SamplingConfig(args.temp, args.top_k, args.top_p, args.seed)
-    if args.n_predict < 1 or args.warmups < 0 or args.threads < 1:
+    if args.n_predict < 1 or args.warmups < 0 or (args.threads is not None and args.threads < 1):
         parser.error("n-predict/threads must be positive and warmups nonnegative")
+    if args.workers is not None and args.workers < 1:
+        parser.error("workers must be positive")
     kwargs = json.loads(args.chat_template_kwargs)
     if not isinstance(kwargs, dict):
         parser.error("chat-template-kwargs must be a JSON object")
@@ -71,9 +89,19 @@ def main(argv=None):
 
     import torch
     from .backend import ArtifactBackend
-    torch.set_num_threads(args.threads)
-    backend = ArtifactBackend.load(args.artifact, device=args.device, sampling=sampling,
-                                   cuda_graph=args.cuda_graph, warmups=args.warmups)
+    cpu = torch.device(args.device).type == "cpu"
+    threads, workers = thread_options(
+        1 if args.threads is None else args.threads, args.workers, cpu)
+    if args.workers is not None and not cpu:
+        parser.error("--workers configures a cpu-worker/v1 Artifact")
+    # Host-side torch work is small and serial; a wider intra-op pool only
+    # spins on cores the OpenMP team needs between launches.
+    torch.set_num_threads(threads)
+    backend = ArtifactBackend.load(
+        args.artifact, device=args.device, sampling=sampling,
+        cuda_graph=args.cuda_graph, warmups=args.warmups,
+        worker_count=workers, prefill_artifact=args.prefill_artifact,
+    )
     output = None
     try:
         tokenizer, eos = load_tokenizer(args.checkpoint, backend)
@@ -90,8 +118,11 @@ def main(argv=None):
             output = args.metrics_file.open("x")
             output.write(json.dumps({"event": "load", **info}) + "\n")
             output.flush()
-        print(f"FlagMega | {info['gpu']} | context {engine.capacity} | prefill: compiled token scan\n"
-              f"load {backend.load_ms:.2f} ms; prepare/JIT/graph {backend.prepare_ms:.2f} ms",
+        prefill_mode = ("compiled token scan" if getattr(backend, "prefill", None) is None
+                        else f"compiled {backend.prefill_chunk}-token chunks, token-scan tail")
+        print(f"FlagMega | {info['gpu']} | context {engine.capacity} | prefill: {prefill_mode}\n"
+              f"load {backend.load_ms:.2f} ms; prepare {backend.prepare_ms:.2f} ms; "
+              f"first step {backend.first_step_ms:.2f} ms; warmup {backend.warmup_ms:.2f} ms",
               file=sys.stderr, flush=True)
         last = None
         turn = 0

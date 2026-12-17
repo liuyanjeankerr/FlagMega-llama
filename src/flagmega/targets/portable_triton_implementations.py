@@ -281,6 +281,14 @@ def portable_triton_implementation_model(
             contract={"weight_encoding": "gguf_native"},
         ),
         _implementation(
+            "tir.quantized_moe_decode.gemv",
+            "quantized_moe_decode",
+            "gemv",
+            {"elements_per_program": 256},
+            contract={"mode": "decode"},
+            facts={"portable_triton": True},
+        ),
+        _implementation(
             "tir.greedy_sample.distributed_argmax",
             "greedy_sample",
             "distributed_argmax",
@@ -336,6 +344,27 @@ def portable_triton_implementation_model(
             "persistent",
             {"tile_channels": 128},
             requires=cooperative,
+        ),
+        _implementation(
+            "tir.ple_convolution.persistent",
+            "ple_convolution",
+            "persistent",
+            {"tile_channels": 128},
+            requires=cooperative,
+        ),
+        _implementation(
+            "tir.hc_gate_scale.local",
+            "hc_gate_scale",
+            "local",
+            {"block_size": 1024},
+        ),
+        _implementation(
+            "tir.elementwise.ple_gate.scalar",
+            "elementwise",
+            "ple_gate",
+            {"elements_per_program": 256},
+            contract={"semantic_op": "nn.ple_gate", "vectorization_kind": "scalar"},
+            facts={"portable_triton": True},
         ),
         _implementation(
             "tir.gdn_recurrent.persistent",
@@ -2132,6 +2161,7 @@ def portable_triton_implementation_model(
         "block_fp8": ("tir.block_fp8.mma", "tir.block_fp8.simt", "tir.block_fp8.native_simt"),
         "interleaved_projection": ("tir.interleaved_projection.simt",),
         "matmul_glu": ("tir.matmul_glu.mma", "tir.matmul_glu.simt", "tir.matmul_glu.native_simt"),
+        "quantized_moe_decode": ("tir.quantized_moe_decode.gemv",),
         "greedy_sample": ("tir.greedy_sample.distributed_argmax",),
         "rms_norm": ("tir.rms_norm.local",),
         "norm_stats": (
@@ -2144,6 +2174,8 @@ def portable_triton_implementation_model(
             "tir.gated_norm_apply.local",
         ),
         "gdn_convolution": ("tir.gdn_convolution.persistent",),
+        "ple_convolution": ("tir.ple_convolution.persistent",),
+        "hc_gate_scale": ("tir.hc_gate_scale.local",),
         "gdn_recurrent": ("tir.gdn_recurrent.persistent", "tir.gdn_recurrent.persistent_k256",
                           "tir.gdn_recurrent.persistent_k512"),
         "distributed_boxing": (

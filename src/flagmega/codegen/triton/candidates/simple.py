@@ -76,6 +76,10 @@ def _native_gguf_applicable(implementation, native_quant) -> bool:
     # implementation must not serve a block-FP8 (activation-quantizing) call.
     if native_quant is not None:
         return implementation.variant == "simt"
+    # A native-only implementation decodes integer blocks without fp8
+    # activations, so it never serves an FP8-weight node.
+    if implementation.contract.get("native_weight_encoding", False):
+        return False
     return implementation.contract.get("weight_encoding") != "gguf_native"
 
 
@@ -104,6 +108,8 @@ class BlockFp8CandidateProvider:
         if not candidates:
             return None
         return _proposal(candidates, context.choose_default("block_fp8", candidates))
+
+
 
 
 def _supports_chip_projection_blocks(node, context):
@@ -226,6 +232,26 @@ def _rms_vector_schedule(contract, parameters):
     )
 
 
+class QuantizedMoeDecodeCandidateProvider:
+    op_names = frozenset({"nn.quantized_moe_decode", "nn.quantized_moe_shared_decode",
+                          "nn.quantized_moe_packed_shared_decode"})
+
+    def propose(self, node: Node, context: TritonCandidateContext) -> TritonCandidateProposal | None:
+        # The fused expert walk is defined by the FTT quantized dot
+        # primitives, so only the C++ backend owns a template for it.
+        if context.codegen_backend != "cpp":
+            return None
+        candidates = tuple(
+            context.configure_implementation(implementation)
+            for implementation in context.implementations(
+                "quantized_moe_decode", mode="decode"
+            )
+        )
+        if not candidates:
+            return None
+        return _proposal(candidates, context.choose_default("quantized_moe_decode", candidates))
+
+
 class GdnCandidateProvider:
     op_names = frozenset({
         "nn.gdn_convolution",
@@ -294,12 +320,47 @@ def _gdn_applicable(node, context, implementation):
             == (1, int(node.attrs["num_value_heads"]), int(node.attrs["value_head_dim"]), key_dim // 4))
 
 
+class PleCandidateProvider:
+    op_names = frozenset({
+        "nn.ple_convolution",
+    })
+
+    def propose(self, node: Node, context: TritonCandidateContext) -> TritonCandidateProposal | None:
+        del node
+        candidates = tuple(
+            context.configure_implementation(implementation)
+            for implementation in context.implementations("ple_convolution")
+        )
+        if not candidates:
+            return None
+        return _proposal(candidates, context.choose_default("ple_convolution", candidates))
+
+
+class HcGateScaleCandidateProvider:
+    op_names = frozenset({
+        "nn.hc_gate_scale",
+    })
+
+    def propose(self, node: Node, context: TritonCandidateContext) -> TritonCandidateProposal | None:
+        del node
+        candidates = tuple(
+            context.configure_implementation(implementation)
+            for implementation in context.implementations("hc_gate_scale")
+        )
+        if not candidates:
+            return None
+        return _proposal(candidates, context.choose_default("hc_gate_scale", candidates))
+
+
 __all__ = [
     "BlockFp8CandidateProvider",
+    "HcGateScaleCandidateProvider",
     "ElementwiseCandidateProvider",
     "EmbeddingCandidateProvider",
     "GdnCandidateProvider",
     "GreedySampleCandidateProvider",
     "MatmulGluCandidateProvider",
+    "PleCandidateProvider",
+    "QuantizedMoeDecodeCandidateProvider",
     "RmsNormCandidateProvider",
 ]

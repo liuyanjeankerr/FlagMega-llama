@@ -58,3 +58,46 @@ def test_explicit_norm_vectorizes_stats_and_apply_on_a_divisible_reduction_axis(
         evaluator.run(vectorized, {"value": value, "weight": weight})[0],
         evaluator.run(module, {"value": value, "weight": weight})[0],
     )
+
+
+def _build_wider_parameter_norm():
+    """hc_norm shape: value (tokens, hc, e) with an end-aligned (hc, e) gamma scale
+    under the wider_parameters opt-in."""
+
+    class Graph(fm.Module):
+
+        def __init__(self):
+            super().__init__(dialect="nn", stage="imported", entry="main")
+
+        def forward(self):
+            value = self.input("value", fm.tensor_type("bfloat16", (3, 4, 16)), id="value")
+            wide = fm.F.tensors.cast(value, "float32", name="wide")
+            stats = fm.F.nn.norm_stats(wide, axis=-1, use_mean=False, name="stats")
+            scale = self.input("scale", fm.tensor_type("float32", (4, 16)), id="scale")
+            bias = self.input("bias", fm.tensor_type("float32", (16, )), id="bias")
+            output = fm.F.nn.norm_apply(
+                value, stats, scale, bias, axis=-1, epsilon=1e-6, use_mean=False,
+                round_before_scale=True, output_dtype="bfloat16", wider_parameters=True,
+                name="output",
+            )
+            self.function("main", (value, scale, bias), (output, ))
+
+    return Graph().build()
+
+
+def test_wider_parameter_norm_vectorizes_and_matches_reference():
+    module = _build_wider_parameter_norm()
+    vectorized = Compiler().compile(module, stop_after="apply-vectorization").module
+
+    assert vectorized.selection_map[
+        "vectorization.output"].candidate_id == "vectorization.norm_apply.reduction_axis"
+    assert vectorized.node_map["output"].metadata["vectorized_from"] == "nn.norm_apply"
+
+    value = torch.randn(3, 4, 16, dtype=torch.bfloat16)
+    scale = torch.randn(4, 16, dtype=torch.float32)
+    bias = torch.randn(16, dtype=torch.float32)
+    evaluator = TorchEvaluator(DictWeightResolver({}))
+    torch.testing.assert_close(
+        evaluator.run(vectorized, {"value": value, "scale": scale, "bias": bias})[0],
+        evaluator.run(module, {"value": value, "scale": scale, "bias": bias})[0],
+    )

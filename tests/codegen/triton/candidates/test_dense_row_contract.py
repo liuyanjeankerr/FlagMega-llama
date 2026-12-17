@@ -1,10 +1,15 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
+
 import pytest
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.candidates.dense_matmul import _supports_local_rows
+from flagmega.codegen.triton.candidates.dense_matmul import (
+    _projection_norm_match,
+    _supports_local_rows,
+)
 from flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
 
 
@@ -29,3 +34,15 @@ def test_dense_single_row_contract_uses_capacity_not_global_token_count():
                 if impl.id == "tir.dense_matmul.packed_tensor_descriptor_smem_pipeline_gemv")
     assert _supports_local_rows(impl, value)
     assert not _supports_local_rows(impl, tensor)
+
+
+@pytest.mark.parametrize("policy", ["emulated-grid/v1", "cpu-worker/v1"])
+def test_cpu_projection_norm_fusion_waits_for_semantic_lowering(policy):
+    node = fm.Node("projection", "builtin.none", (), fm.NoneType())
+    context = SimpleNamespace(
+        target=SimpleNamespace(name="cpu-aarch64", execution_policy=policy),
+        projection_norm_matches={node.id: object()},
+        is_reusable=lambda value: True,
+    )
+
+    assert _projection_norm_match(context, node) is None

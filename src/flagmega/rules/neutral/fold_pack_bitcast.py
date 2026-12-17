@@ -3,7 +3,7 @@
 """Fold inverse views and collapse contiguous final-axis repacking to a view."""
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir import IRModule, Node, get_definition
+from flagmega.ir import IRModule, Node, VectorType, get_definition
 from flagmega.ir.distributed_inference import tensor_of
 from flagmega.ir.ops.tensors.pack import _pack_axes
 from flagmega.ir.types import data_type_to_data
@@ -15,6 +15,7 @@ _PATTERN = F.tensors.is_pack(
     F.tensors.is_bitcast(_INPUT, call_name="bitcast"),
     call_name="pack",
 )
+_DIRECT_PATTERN = F.tensors.is_pack(_INPUT, call_name="pack")
 
 
 def _rewrite(result: MatchResult, _module: IRModule):
@@ -48,4 +49,32 @@ def fold_pack_bitcast_rule() -> RewriteRule:
     return RewriteRule("FoldPackBitcast", pattern=_PATTERN, rewrite=_rewrite)
 
 
-__all__ = ["fold_pack_bitcast_rule"]
+def _rewrite_direct(result: MatchResult, _module: IRModule):
+    node = result["pack"]
+    source = result["input"]
+    assert isinstance(node, Node) and isinstance(source, Node)
+    source_type = tensor_of(source.type)
+    if isinstance(source_type.dtype, VectorType):
+        return node
+    axes = _pack_axes(node.attrs, len(node.attrs["lanes"]), source_type.rank)
+    if not axes or any(axis != source_type.rank - 1 for axis in axes):
+        return node
+    try:
+        prepared = get_definition("tensors.bitcast").prepare(
+            (source,), {"dtype": data_type_to_data(tensor_of(node.type).dtype)})
+    except IRSchemaError:
+        return node
+    if prepared.result_type != node.type:
+        return node
+    return Node(
+        node.id, "tensors.bitcast", (source.id,), prepared.result_type,
+        prepared.effect, prepared.attrs,
+        {**dict(node.metadata), "rewritten_by": "PackToBitcast"},
+    )
+
+
+def pack_to_bitcast_rule() -> RewriteRule:
+    return RewriteRule("PackToBitcast", pattern=_DIRECT_PATTERN, rewrite=_rewrite_direct)
+
+
+__all__ = ["fold_pack_bitcast_rule", "pack_to_bitcast_rule"]

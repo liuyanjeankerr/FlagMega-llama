@@ -35,7 +35,7 @@ def test_state_fields_alone_do_not_select_single_token_convenience_adapter(monke
     marker = object()
     monkeypatch.setattr(runtime_module, "GeneratedTirCallGraphModule", lambda *args: marker)
     for name in ("GeneratedTirGatedDeltaNetModule", "GeneratedTirPagedAttentionModelModule",
-                 "GeneratedTirPagedAttentionLayerModule"):
+                 "GeneratedTirPagedAttentionLayerModule", "GeneratedTirPagedAttentionPrefillModule"):
         monkeypatch.setattr(runtime_module, name,
                             lambda *args: pytest.fail("The single-token adapter does not implement this entry ABI."))
     assert runtime_module.create_tir_runtime(None, None, module, None) is marker
@@ -93,3 +93,30 @@ def test_single_token_logical_entry_keeps_convenience_adapter(monkeypatch, distr
     marker = object()
     monkeypatch.setattr(runtime_module, adapter, lambda *args: marker)
     assert runtime_module.create_tir_runtime(None, None, module, None) is marker
+
+
+@pytest.mark.parametrize("tokens,logits_shape,adapter", (
+    (4, (1, 16), "GeneratedTirPagedAttentionPrefillModule"),
+    (4, (4, 16), "GeneratedTirCallGraphModule"),
+    (4, (1, 16), "GeneratedTirCallGraphModule"),
+))
+def test_multi_token_paged_entry_selects_prefill_adapter_only_for_last_token_logits(
+        monkeypatch, tokens, logits_shape, adapter):
+    builder = fm.IRBuilder(dialect="high_level", stage="imported")
+    value = builder.var("input_ids", fm.tensor_type("int32", (tokens, )))
+    state = builder.var("state", PagedAttentionStateConfig(1, 2, 8).ref_type)
+    logits = builder.var("logits", fm.tensor_type("float32", logits_shape))
+    outputs = (logits, state)
+    if adapter == "GeneratedTirCallGraphModule" and logits_shape == (1, 16):
+        builder.function("main", (value, state), (builder.var("extra", fm.tensor_type("float32", (2, ))), *outputs))
+    else:
+        builder.function("main", (value, state), outputs)
+    module = fm.verify_module(builder.build(entry="main"))
+    for name in ("GeneratedTirGatedDeltaNetModule", "GeneratedTirPagedAttentionModelModule",
+                 "GeneratedTirPagedAttentionLayerModule"):
+        monkeypatch.setattr(runtime_module, name, lambda *args: pytest.fail("wrong adapter"))
+    if adapter == "GeneratedTirPagedAttentionPrefillModule":
+        monkeypatch.setattr(runtime_module, adapter, lambda *args: None)
+        assert runtime_module.tir_runtime_type(module) is runtime_module.GeneratedTirPagedAttentionPrefillModule
+    else:
+        assert runtime_module.tir_runtime_type(module).__name__ == adapter

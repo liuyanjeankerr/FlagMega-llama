@@ -59,10 +59,11 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
         if (value_head != cached_head) {
 {% for weight in ["b", "a"] %}
 {% set encoding = call[weight ~ "_weight_encoding"] %}
-{% if encoding in ("IQ4_XS", "Q4_K") %}
+{% set enc_map = {"IQ4_XS": ("iq4_xs", 136, 256), "Q4_K": ("q4_k", 144, 256), "Q4_0": ("q4_0", 18, 32), "Q4_1": ("q4_1", 20, 32), "Q5_0": ("q5_0", 22, 32), "Q6_K": ("q6_k", 210, 256), "Q8_0": ("q8_0", 34, 32)} %}
+{% if encoding in enc_map %}
             const auto *{{ weight }}_row = reinterpret_cast<const unsigned char *>(ftt_gdn_{{ weight }}_weight)
-                + value_head * {{ (call.projection_dim // 256) * (136 if encoding == "IQ4_XS" else 144) }}LL;
-            float {{ weight }}_projection = ftt::quantized::dot<ftt::quantized::encoding::{{ "iq4_xs" if encoding == "IQ4_XS" else "q4_k" }}>(ftt_gdn_projection_input, {{ weight }}_row, {{ call.projection_dim }}LL);
+                + value_head * {{ (call.projection_dim // enc_map[encoding][2]) * enc_map[encoding][1] }}LL;
+            float {{ weight }}_projection = ftt::quantized::dot<ftt::quantized::encoding::{{ enc_map[encoding][0] }}>(ftt_gdn_projection_input, {{ weight }}_row, {{ call.projection_dim }}LL);
 {% else %}
             float {{ weight }}_projection = 0.0f;
             FTT_NO_UNROLL
