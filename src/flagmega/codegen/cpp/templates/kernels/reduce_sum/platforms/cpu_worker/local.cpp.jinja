@@ -1,0 +1,46 @@
+// flagmega-kernel: reduce_sum/local platform=cpu_worker
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% if render_calls is defined %}
+{% for call in render_calls %}
+{% if call.family == "reduce_sum" and call.variant == "local" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates(worker=true) }}
+{{ entry.worker_identity() }}
+{% if call.identity %}
+{{ entry.strided_loop("_fm_row", call.rows) }} {
+        if (!({{ call.outer_active | cppexpr }}) || !({{ call.writer_active | cppexpr }})) {
+            continue;
+        }
+        auto *const ftt_result = {{ call.result | cppexpr }};
+{% if call.scalar_value is not none %}
+        ftt_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_result, {{ call.scalar_value | cppexpr }});
+{% else %}
+        auto *const ftt_source = {{ call.source | cppexpr }};
+        ftt_result[{{ call.result_offset | cppexpr }}] =
+            ftt::store_as(ftt_result, ftt::to_float(ftt_source[{{ call.source_offset | cppexpr }}]));
+{% endif %}
+    }
+{% else %}
+    auto *const ftt_source = {{ call.source | cppexpr }};
+{{ entry.strided_loop("_fm_row", call.rows) }} {
+        if (!({{ call.outer_active | cppexpr }})) {
+            continue;
+        }
+        float ftt_accumulator = 0.0f;
+        for (ftt::dim_t _fm_offsets = 0; _fm_offsets < {{ call.capacity }}LL; ++_fm_offsets) {
+            if (!({{ call.active | cppexpr }})) {
+                continue;
+            }
+            ftt_accumulator += ftt::to_float(ftt_source[{{ call.source_offset | cppexpr }}]);
+        }
+        if (!({{ call.writer_active | cppexpr }})) {
+            continue;
+        }
+        auto *const ftt_result = {{ call.result | cppexpr }};
+        ftt_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt_accumulator);
+    }
+{% endif %}
+}
+{% endif %}
+{% endfor %}
+{% endif %}

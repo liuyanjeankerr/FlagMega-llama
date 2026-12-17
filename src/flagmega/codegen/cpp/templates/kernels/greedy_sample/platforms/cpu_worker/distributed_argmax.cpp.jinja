@@ -1,0 +1,77 @@
+// flagmega-kernel: greedy_sample/distributed_argmax platform=cpu_worker
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "greedy_sample" and call.variant == "distributed_argmax" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates(worker=true) }}
+{{ entry.worker_identity() }}
+    auto *const ftt_logits = {{ call.logits | cppexpr }};
+    auto *const ftt_partial_max = {{ call.partial_max | cppexpr }};
+    auto *const ftt_partial_index = {{ call.partial_index | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+    for (ftt::dim_t batch_local = 0;
+         batch_local < {{ call.batch_capacity }}LL; ++batch_local) {
+        float greedy_best = -__builtin_inff();
+        ftt::dim_t greedy_index = {{ call.vocab_size }}LL;
+{{ entry.static_loop("vocab_offsets", call.local_capacity) }}
+            if (!({{ call.active | cppexpr }})) {
+                continue;
+            }
+            const float vocab_value =
+                ftt::to_float(ftt_logits[{{ call.logits_offset | cppexpr }}]);
+            ftt::argmax_combine(greedy_best, greedy_index, vocab_value,
+                                {{ call.logical_index | cppexpr }});
+        }
+        const ftt::dim_t partial_offset =
+            batch_local * {{ mesh_size }}LL + shard_index;
+        if (ftt_thread == 0) {
+            ftt_partial_max[partial_offset] =
+                ftt::store_as(ftt_partial_max, -__builtin_inff());
+            ftt_partial_index[partial_offset] =
+                ftt::store_index(ftt_partial_index, {{ call.vocab_size }}LL);
+        }
+{{ entry.team_barrier() }}
+#pragma omp critical
+        {
+            float owner_best = ftt::to_float(ftt_partial_max[partial_offset]);
+            ftt::dim_t owner_index =
+                static_cast<ftt::dim_t>(ftt_partial_index[partial_offset]);
+            ftt::argmax_combine(owner_best, owner_index, greedy_best, greedy_index);
+            ftt_partial_max[partial_offset] =
+                ftt::store_as(ftt_partial_max, owner_best);
+            ftt_partial_index[partial_offset] =
+                ftt::store_index(ftt_partial_index, owner_index);
+        }
+{{ entry.team_barrier() }}
+    }
+    if (ftt_thread != 0 || !({{ call.result_writer | cppexpr }})) {
+        return;
+    }
+    for (ftt::dim_t result_batch = 0;
+         result_batch < {{ call.result_capacity }}LL; ++result_batch) {
+        float greedy_best = -__builtin_inff();
+        ftt::dim_t greedy_result = {{ call.vocab_size }}LL;
+        for (ftt::dim_t partial_batch = 0;
+             partial_batch < {{ call.batch_capacity }}LL; ++partial_batch) {
+            for (ftt::dim_t greedy_owners = 0;
+                 greedy_owners < {{ mesh_size }}LL; ++greedy_owners) {
+                if (!(({{ call.partial_batch_logical | cppexpr }})
+                      == ({{ call.result_logical_batch | cppexpr }}))) {
+                    continue;
+                }
+                const ftt::dim_t partial_offset =
+                    partial_batch * {{ mesh_size }}LL + greedy_owners;
+                ftt::argmax_combine(
+                    greedy_best, greedy_result,
+                    ftt::to_float(ftt_partial_max[partial_offset]),
+                    static_cast<ftt::dim_t>(ftt_partial_index[partial_offset]));
+            }
+        }
+        if ({{ call.result_active | cppexpr }}) {
+            ftt_result[{{ call.result_offset | cppexpr }}] =
+                ftt::store_index(ftt_result, greedy_result);
+        }
+    }
+}
+{% endif %}
+{% endfor %}

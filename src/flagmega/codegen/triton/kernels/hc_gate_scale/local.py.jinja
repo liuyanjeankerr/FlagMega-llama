@@ -1,0 +1,41 @@
+# flagmega-kernel: hc_gate_scale/local platform=generic
+{% if render_calls is defined %}
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "hc_gate_scale" and call.variant == "local" %}
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    for hc_gate_scale_start in tl.range(
+        0, {{ call.local_capacity }}, {{ call.tile }}
+    ):
+        hc_gate_scale_offsets = (
+            hc_gate_scale_start + tl.arange(0, {{ call.tile }})
+        )
+        hc_gate_scale_mask = (
+            (hc_gate_scale_offsets < {{ call.local_capacity }})
+            & ({{ call.active }})
+        )
+        gate_load = tl.load(
+            {{ call.inject }} + ({{ call.inject_offset }}),
+            mask=hc_gate_scale_mask,
+            other=0.0,
+        ).to(tl.float32)
+        value_load = tl.load(
+            {{ call.value }} + ({{ call.value_offset }}),
+            mask=hc_gate_scale_mask,
+            other=0.0,
+        ).to(tl.float32)
+        sigmoid_value = tl.sigmoid(gate_load)
+        gate_dtype = {{ call.gate_dtype | default('tl.bfloat16') }}
+        sigmoid_rounded = sigmoid_value.to(gate_dtype).to(tl.float32)
+        gate_rounded = (sigmoid_rounded * {{ call.gate_multiplier }}).to(gate_dtype).to(tl.float32)
+        product = gate_rounded * value_load
+        tl.store(
+            {{ call.result }} + ({{ call.result_offset }}),
+            product.to({{ call.result_dtype | default('tl.bfloat16') }}),
+            mask=hc_gate_scale_mask,
+        )
+{% endif %}
+{% endfor %}
+{% endif %}
