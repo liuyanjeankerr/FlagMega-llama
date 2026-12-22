@@ -92,8 +92,8 @@ def import_graph(checkpoint):
     fused = os.environ.get("FLAGMEGA_MOE_FUSED_SHARED", "1") != "0"
     packed = os.environ.get("FLAGMEGA_MOE_PACKED", "1") != "0"
     if is_moe(checkpoint) and not (fused and packed):
-        from flagmega.importer.model import apply_numerical_profile
-        from flagmega.importer.qwen3_5_moe.gguf import Qwen35MoeGgufImporter
+        from flagmega.importer.core.model import apply_numerical_profile
+        from flagmega.importer.models.qwen3_5.gguf import Qwen35MoeGgufImporter
         module = Qwen35MoeGgufImporter(checkpoint, fused_shared_expert=fused, packed_experts=packed).import_module()
         return apply_numerical_profile(module, "nncase")
     return import_model(checkpoint)
@@ -108,7 +108,7 @@ def run_moe_generation(runtime, tokenizer, ids, steps, out):
     seq_lens includes the token being processed, slot_mapping names its slot.
     GDN convolution/recurrent state updates in place inside the kernels.
     """
-    from flagmega.runtime.module import _allocate_tensor
+    from flagmega.runtime.entries.tensor_abi import _allocate_tensor
 
     module = runtime.ir_module
     entry = module.function_map[module.entry]

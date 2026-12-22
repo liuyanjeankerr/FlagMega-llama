@@ -21,7 +21,7 @@ import numpy as np
 import torch
 
 from flagmega.runtime import load
-from flagmega.runtime.module import _allocate_tensor
+from flagmega.runtime.entries.tensor_abi import _allocate_tensor
 
 
 class PleRows:

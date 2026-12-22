@@ -28,8 +28,8 @@ GGUF = Path(os.environ.get("FLAGMEGA_GGUF", Path.home() / "models/qwen35-35b-a3b
 
 def import_phase(layer, phase, tokens):
     from flagmega.importer import GGUFCheckpoint
-    from flagmega.importer.model import apply_numerical_profile
-    from flagmega.importer.qwen3_5_moe.gguf import Qwen35MoeGgufImporter
+    from flagmega.importer.core.model import apply_numerical_profile
+    from flagmega.importer.models.qwen3_5.gguf import Qwen35MoeGgufImporter
     extra = {"all_logits": True} if phase == "prefill" and os.environ.get("PROBE_ALL_LOGITS") == "1" else {}
     # KV capacity: FLAGMEGA_NUM_BLOCKS pages of FLAGMEGA_BLOCK_SIZE tokens (default 16 x 256 = 4096 tokens).
     # FLAGMEGA_NUM_BLOCKS=1 FLAGMEGA_BLOCK_SIZE=<context> is llama.cpp's KV layout (the ggml-flagos provider's).
@@ -178,7 +178,7 @@ def profile(out, tokens, chunks):
 
 
 def make_bindings(runtime):
-    from flagmega.runtime.module import _allocate_tensor
+    from flagmega.runtime.entries.tensor_abi import _allocate_tensor
     module = runtime.ir_module
     entry = module.function_map[module.entry]
     bindings = {}
