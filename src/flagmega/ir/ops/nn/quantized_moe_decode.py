@@ -5,8 +5,8 @@
 from typing import Mapping, Sequence
 
 from flagmega.errors import EvaluationError, IRSchemaError
-from flagmega.ir.distributed_inference import all_broadcast, broadcast_ir_type, placement_of, tensor_of
-from flagmega.ir.model import DistributedType, IRType, Node, tensor_type
+from flagmega.ir.types.distributed_inference import all_broadcast, broadcast_ir_type, placement_of, tensor_of
+from flagmega.ir.core.model import DistributedType, IRType, Node, tensor_type
 from flagmega.ir.ops.core import (
     OpCost,
     OpDefinition,
@@ -15,9 +15,9 @@ from flagmega.ir.ops.core import (
     op_definition,
     tensor_nbytes,
 )
-from flagmega.ir.ops.math._quantized import BLOCK_BYTES, BLOCK_ELEMENTS, matrix_width
+from flagmega.ir.formats.quantized import BLOCK_BYTES, BLOCK_ELEMENTS, matrix_width
 from flagmega.ir.types import DType
-from flagmega.ir.type_pattern import has_rank, is_tensor
+from flagmega.ir.types.type_pattern import has_rank, is_tensor
 
 
 @op_definition(
@@ -396,7 +396,7 @@ class QuantizedMoePackedSharedDecode(OpDefinition):
 
 
 def _decode_bank(weight, encoding, torch):
-    from flagmega.ir.ops.math._quantized import decode_native_rows
+    from flagmega.ir.formats.quantized import decode_native_rows
     experts, rows, row_bytes = (int(size) for size in weight.shape)
     flat = weight.reshape(experts * rows, row_bytes)
     decoded = decode_native_rows(flat, encoding)
@@ -431,7 +431,7 @@ def quantized_moe_decode(*, value, router_weight, gate_weight, up_weight, down_w
 def quantized_moe_shared_decode(*, value, router_weight, gate_weight, up_weight, down_weight, shared_gate_weight,
                                 shared_up_weight, shared_down_weight, shared_gate_row, attrs, context=None):
     """Reference: the unfused graph's op chain, boundary for boundary."""
-    from flagmega.ir.ops.math._quantized import native_linear
+    from flagmega.ir.formats.quantized import native_linear
     from flagmega.ir.ops.math.matmul import matmul_value
     torch = context.torch if context is not None else _torch()
     routed = quantized_moe_decode(value=value, router_weight=router_weight, gate_weight=gate_weight,

@@ -5,9 +5,9 @@
 from typing import Mapping, Sequence
 
 from flagmega.errors import EvaluationError, IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.memory_effect import MemoryEffect
-from flagmega.ir.model import Effect, IRType, Node, TensorType, TupleType, effect
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.core.memory_effect import MemoryEffect
+from flagmega.ir.core.model import Effect, IRType, Node, TensorType, TupleType, effect
 from flagmega.ir.ops.core import (
     OpCost,
     OpDefinition,
@@ -16,7 +16,7 @@ from flagmega.ir.ops.core import (
     op_definition,
 )
 from flagmega.ir.ops.nn._ple_state import PleState
-from flagmega.ir.type_pattern import has_rank, is_ref, is_tensor
+from flagmega.ir.types.type_pattern import has_rank, is_ref, is_tensor
 
 
 @op_definition(

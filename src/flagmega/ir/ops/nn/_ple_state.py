@@ -7,7 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 from flagmega.errors import EvaluationError, IRSchemaError
-from flagmega.ir.model import RefType, TensorType, tensor_type
+from flagmega.ir.core.model import RefType, TensorType, tensor_type
 from flagmega.ir.types import DType
 
 

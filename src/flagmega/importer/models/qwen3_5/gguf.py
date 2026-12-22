@@ -7,13 +7,13 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from flagmega.errors import ImporterError
-from flagmega.importer.checkpoint import checkpoint_from_path
-from flagmega.importer.source import attach_import_source_locations
+from flagmega.importer.core.checkpoint import checkpoint_from_path
+from flagmega.importer.core.source import attach_import_source_locations
 from flagmega.ir import DType, F, Module, TupleType, effect, tensor_type, verify_module
-from flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig
-from flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig
-from flagmega.importer.qwen3_5_dense import rms_norm
-from flagmega.importer.qwen3_5_moe.config import Qwen35MoeConfig
+from flagmega.ir.schemas.states.gdn import GatedDeltaNetStateConfig
+from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig
+from flagmega.importer.models.qwen3_5.decoder import rms_norm
+from flagmega.importer.models.qwen3_5.config import Qwen35MoeConfig
 
 NATIVE_ENCODINGS = ("IQ4_XS", "Q4_K", "Q4_0", "Q4_1", "Q5_0", "Q6_K", "Q8_0")
 

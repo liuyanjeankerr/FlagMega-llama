@@ -27,9 +27,9 @@ from flagmega.weight_quantization import (
     INT8_WEIGHT_QUANTIZATION,
     validate_weight_quantization,
 )
-from flagmega.targets.iluvatar_bi_v150 import IluvatarBiV150Machine
-from flagmega.targets.ntt_options import NttTargetOptions
-from flagmega.targets.pyntt import PyNttTarget
+from flagmega.targets.iluvatar import IluvatarBiV150Machine
+from flagmega.targets.ftt.options import NttTargetOptions
+from flagmega.targets.ftt.pyftt import PyNttTarget
 
 
 def cpu_triton_implementation_model():
@@ -42,7 +42,7 @@ def cpu_triton_implementation_model():
     """
     from dataclasses import replace
 
-    from flagmega.targets.iluvatar_bi_v150 import (
+    from flagmega.targets.iluvatar import (
         corex_triton_implementation_model,
     )
     model = corex_triton_implementation_model()

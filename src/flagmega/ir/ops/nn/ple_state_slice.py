@@ -11,11 +11,11 @@ allocate or copy new state. This op itself does not read/write field data.
 from dataclasses import replace
 
 from flagmega.errors import EvaluationError, IRSchemaError
-from flagmega.ir.memory_effect import MemoryEffect
-from flagmega.ir.model import DType, RefType, TensorType, tensor_type
+from flagmega.ir.core.memory_effect import MemoryEffect
+from flagmega.ir.core.model import DType, RefType, TensorType, tensor_type
 from flagmega.ir.ops.core import OpCost, OpDefinition, ParameterKind, input_parameter, op_definition
 from flagmega.ir.ops.nn._ple_state import PleState
-from flagmega.ir.type_pattern import has_dtype, has_rank, is_ref, is_tensor
+from flagmega.ir.types.type_pattern import has_dtype, has_rank, is_ref, is_tensor
 
 
 @op_definition("nn.ple_state_slice", namespace="nn", functional_name="ple_state_slice",

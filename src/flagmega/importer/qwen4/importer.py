@@ -5,7 +5,7 @@
 from pathlib import Path
 
 from flagmega.errors import ImporterError
-from flagmega.importer.checkpoint import checkpoint_from_path
+from flagmega.importer.core.checkpoint import checkpoint_from_path
 from flagmega.importer.qwen4.gguf import Qwen4GgufImporter
 
 

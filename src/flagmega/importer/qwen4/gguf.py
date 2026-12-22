@@ -13,11 +13,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from flagmega.errors import ImporterError
-from flagmega.importer.checkpoint import checkpoint_from_path
-from flagmega.importer.source import attach_import_source_locations
+from flagmega.importer.core.checkpoint import checkpoint_from_path
+from flagmega.importer.core.source import attach_import_source_locations
 from flagmega.ir import DType, F, Module, TupleType, effect, tensor_type, verify_module
-from flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig
-from flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig
+from flagmega.ir.schemas.states.gdn import GatedDeltaNetStateConfig
+from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig
 from flagmega.ir.ops.nn._ple_state import PleStateConfig
 from flagmega.importer.qwen4.config import Qwen4Config
 
